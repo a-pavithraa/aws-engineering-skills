@@ -4,7 +4,7 @@ HTTP service on ECS Fargate (`{{ runtime }}`, `{{ architecture }}`, container), 
 
 ## How it works
 
-Terraform owns the image repository, the cluster, the log group, the IAM roles, the alarms and one `aws_ecs_express_gateway_service`. Express Mode then creates and owns the load balancer, listener rules, target groups, security groups, certificate, scaling policy and a deployment alarm. Do not manage those with Terraform: they belong to the service, and deleting the service deletes them.
+Terraform owns the image repository, the cluster, the log group, the IAM roles, the alarms and one `aws_ecs_express_gateway_service`. Express Mode then creates and owns the load balancer, listener rules, target groups, security groups, certificate, scaling policy and a deployment alarm. Do not manage those with Terraform: they belong to the service. The load balancer is shared by up to 25 Express Mode services in the same VPC; Express Mode adds one when needed and deletes it when no service uses it.
 
 | Setting | Value | Why |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Terraform owns the image repository, the cluster, the log group, the IAM roles, 
 
 {% if min_tasks == 1 %}This service runs one task by decision: {{ single_task_reason }}. A rollout still runs the old and the new task together: Express Mode starts the new tasks, shifts traffic in a canary and only then stops the old ones. For those minutes, anything a task keeps in memory (timers, rate limits, caches, sessions) exists twice, and requests reach either copy.{% else %}The service runs at least {{ min_tasks }} tasks, and a rollout runs the old and the new tasks together. Anything a task keeps in memory (timers, rate limits, caches, sessions) exists once per task, and the load balancer sends each request to any of them. Keep shared state outside the task.{% endif %} `GET /hello` returns `instance`, the task ID, so the verifier can show that more than one task answered and that they agree.
 
-Not available in Express Mode: a WAF, load balancer access logs, your own listener rules, and another deployment strategy. If you need one of them, this template is the wrong start.
+Express Mode deploys only canary rollouts. A WAF, load balancer access logs and your own listener rules can be set on the load balancer outside Terraform, but they then apply to every service sharing it and the AWS provider gives no ARN to manage them from here (none up to 6.75; tracked in hashicorp/terraform-provider-aws#49359). If you need one of them, this template is the wrong start.
 
 The service runs in the public subnets of a network made with the `network` template (`network_name`, read from SSM at plan time), or in the `subnet_ids` you give it. The plan fails when neither is set: the template does not use the default VPC.{% if network_name %} This project uses the network `{{ network_name }}`.{% endif %} Deploy the network first. Public subnets give an internet-facing load balancer; private subnets (at least two, through `subnet_ids`) give an internal one. Public subnets need a VPC with an attached internet gateway: without one, Express Mode retries for 30 minutes without saying why. The first Express Mode service in a VPC sets which subnets the shared load balancer uses.
 
