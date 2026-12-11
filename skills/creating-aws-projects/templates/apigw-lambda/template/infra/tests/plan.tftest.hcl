@@ -112,3 +112,49 @@ run "timeout_above_api_limit_is_rejected" {
 
   expect_failures = [var.lambda_timeout_seconds]
 }
+
+run "logs_are_not_shipped_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 0
+    error_message = "No subscription filter without log_destination_arn."
+  }
+}
+
+run "every_log_group_is_shipped_to_the_destination" {
+  command = plan
+
+  variables {
+    log_destination_arn      = "arn:aws:firehose:us-east-1:123456789012:deliverystream/logs"
+    log_destination_role_arn = "arn:aws:iam::123456789012:role/logs-to-firehose"
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 2 && alltrue([for f in aws_cloudwatch_log_subscription_filter.ship : f.filter_pattern == "" && f.role_arn == "arn:aws:iam::123456789012:role/logs-to-firehose"])
+    error_message = "Every log group this project owns is shipped whole, through the given role."
+  }
+}
+
+run "stream_destination_without_a_role_is_rejected" {
+  command = plan
+
+  variables {
+    log_destination_arn = "arn:aws:firehose:us-east-1:123456789012:deliverystream/logs"
+  }
+
+  expect_failures = [var.log_destination_role_arn]
+}
+
+run "logs_destination_in_a_central_account_takes_no_role" {
+  command = plan
+
+  variables {
+    log_destination_arn = "arn:aws:logs:us-east-1:210987654321:destination:org-logs"
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 2
+    error_message = "A CloudWatch Logs destination needs no role in this account."
+  }
+}

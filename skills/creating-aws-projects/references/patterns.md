@@ -91,3 +91,14 @@ The first deploy has two steps: the plan without `image_digest` creates the repo
 | `max_receive_count` | 1-10 | `3` | Deliveries before SQS moves a message to the dead-letter queue |
 | `batch_size` | 1-10 | `10` | Larger batches need a batching window; not in this template |
 | `max_concurrency` | 2-1000 | `2` | The event source's maximum concurrency; it also protects downstream systems |
+
+## Observability, and logs in Kibana, Grafana or Splunk
+
+CloudWatch stays the system of record: the harness, `verify_deployment.py` and `aws-account-review` read it. Do not switch a Lambda function's log destination to S3 or Firehose: the logs leave CloudWatch Logs, so `HARNESS_AWS_1` and the verifier's log check lose them.
+
+Shipping logs out is usually the platform team's job, once per account (an account-level subscription filter or CloudWatch Logs centralization); a project then needs nothing. Without that, set `log_destination_arn` in `infra/envs/<env>.tfvars`, plus `log_destination_role_arn` for a Firehose or Kinesis stream in the same account: `infra/log_shipping.tf` subscribes every log group the project owns.
+
+- A log group takes at most two subscription filters; an account takes one account-level filter per Region.
+- Firehose cannot deliver CloudWatch Logs to an OpenSearch destination: use the CloudWatch Logs OpenSearch subscription, or Kinesis Data Streams to OpenSearch Ingestion.
+- Turn on Firehose's CloudWatch Logs decompression instead of writing a Lambda to unzip records.
+- Promtail is end of life: send to Grafana Loki through Alloy or Firehose.

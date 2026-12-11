@@ -84,6 +84,12 @@ A deploy is not working until the verifier says so. It checks the account and re
 
 To see a refresh from the client side, run `verify_deployment.py watch-rollout` while it runs: it sends the probes until the refresh ends and reports which instances and which `source_sha256` values answered. Old and new both answering is the expected overlap; any failed request fails it.
 
+`verify_deployment.py prove-alarms` sets each alarm to ALARM and back and fails when its notification cannot be published. Everyone subscribed to the alarm topic gets two messages per alarm, so run it in a sandbox or warn them.
+
+## Logs in Kibana, Grafana or Splunk
+
+The logs stay in CloudWatch Logs. To copy them to another tool, set `log_destination_arn` in `infra/envs/<env>.tfvars` (a CloudWatch Logs destination, Firehose stream, Kinesis stream or Lambda function; a stream also needs `log_destination_role_arn`). Leave it empty when the platform team already ships every log group from the account. The creating-aws-projects skill's `references/patterns.md` lists the path to each tool.
+
 ## Remove
 
 ```bash

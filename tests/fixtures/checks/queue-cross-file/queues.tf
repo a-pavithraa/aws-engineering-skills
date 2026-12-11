@@ -3,7 +3,8 @@ resource "aws_sqs_queue" "dead_letter" {
   sqs_managed_sse_enabled = true
 }
 
-# The source queue has no alarm of its own: HARNESS_AWS_4 asks for one on the dead-letter queue only.
+# The source queue has no alarm of its own: HARNESS_AWS_4 asks for one on the dead-letter queue only,
+# HARNESS_AWS_10 fails it.
 resource "aws_sqs_queue" "orders" {
   name                    = "${var.name}-orders"
   sqs_managed_sse_enabled = true
@@ -14,7 +15,7 @@ resource "aws_sqs_queue" "orders" {
   })
 }
 
-# A queue that is not a dead-letter queue needs no alarm from this check.
+# A queue that is not a dead-letter queue needs no alarm from HARNESS_AWS_4; HARNESS_AWS_10 fails it.
 resource "aws_sqs_queue" "events" {
   name                    = "${var.name}-events"
   sqs_managed_sse_enabled = true

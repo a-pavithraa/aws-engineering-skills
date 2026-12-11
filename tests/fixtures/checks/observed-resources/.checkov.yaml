@@ -1,0 +1,6 @@
+# Fixture: only the alarm and log-driver relationships are under test.
+framework:
+  - terraform
+skip-check:
+  - CKV_AWS_158
+  - CKV_AWS_338

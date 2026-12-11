@@ -47,6 +47,12 @@ In a team, apply runs in CI from the approved plan of the merged commit, not fro
 
 A deploy is not working until the verifier says so: it checks the account and region, that the deployed code is this checkout's package, sends the probes in `.verify/probes.json`, and looks for the request in the function's logs. `UNVERIFIED` is not a pass.
 
+`verify_deployment.py prove-alarms` sets each alarm to ALARM and back and fails when its notification cannot be published. Everyone subscribed to the alarm topic gets two messages per alarm, so run it in a sandbox or warn them.
+
+## Logs in Kibana, Grafana or Splunk
+
+The logs stay in CloudWatch Logs. To copy them to another tool, set `log_destination_arn` in `infra/envs/<env>.tfvars` (a CloudWatch Logs destination, Firehose stream, Kinesis stream or Lambda function; a stream also needs `log_destination_role_arn`). Leave it empty when the platform team already ships every log group from the account. The creating-aws-projects skill's `references/patterns.md` lists the path to each tool.
+
 ## Remove
 
 ```bash

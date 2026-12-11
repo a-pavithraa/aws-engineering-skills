@@ -7,6 +7,11 @@ resource "aws_ecs_cluster" "this" {
   }
 }
 
+resource "aws_cloudwatch_log_group" "this" {
+  name              = "/ecs/${var.name}"
+  retention_in_days = 14
+}
+
 resource "aws_ecs_task_definition" "web" {
   family                   = var.name
   requires_compatibilities = ["FARGATE"]
@@ -17,6 +22,10 @@ resource "aws_ecs_task_definition" "web" {
     name                   = "web"
     image                  = "public.ecr.aws/docker/library/python:3.13-slim"
     readonlyRootFilesystem = true
+    logConfiguration = {
+      logDriver = "awslogs"
+      options   = { "awslogs-group" = aws_cloudwatch_log_group.this.name, "awslogs-region" = "us-east-1", "awslogs-stream-prefix" = "web" }
+    }
   }])
 }
 
@@ -31,6 +40,10 @@ resource "aws_ecs_task_definition" "batch" {
     name                   = "batch"
     image                  = "public.ecr.aws/docker/library/python:3.13-slim"
     readonlyRootFilesystem = true
+    logConfiguration = {
+      logDriver = "awslogs"
+      options   = { "awslogs-group" = aws_cloudwatch_log_group.this.name, "awslogs-region" = "us-east-1", "awslogs-stream-prefix" = "batch" }
+    }
   }])
 }
 
