@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Check a project rendered from a template in this skill.
 
-Runs the shared harness checks (aws-iac-team-harness/scripts/check.py) and adds three
+Runs the shared harness checks (aws-iac-team-harness/scripts/check.py) and adds four
 that only make sense right after rendering:
 
-- template-syntax: no Copier/Jinja syntax ({{, {%, [[) left in project files; ${{ is allowed
+- template-syntax: no Copier/Jinja syntax ({{, {%, [[) left in project files; ${{ is allowed.
+  In a render.py --infra-only project only the rendered files are scanned: the app's are its own
 - runtime-profile: the runtime/architecture recorded in .copier-answers.yml still
   passes the profile gate (scripts/profiles.py)
+- placeholders: no tfvars value is still SET-BEFORE-DEPLOY, the marker SKILL.md has the agent
+  write for a value only the user can give
 - harness-installed: the project holds the current harness files and AGENTS.md section,
   so the next agent that changes it runs the same checks
 
@@ -30,10 +33,12 @@ sys.path.insert(0, str(SKILL / "scripts"))
 import apply_harness  # noqa: E402
 import check  # noqa: E402
 import profiles  # noqa: E402
+import render  # noqa: E402
 
 # ${{ is a GitHub Actions expression in the harness workflows, not a Copier placeholder.
 TEMPLATE_SYNTAX = re.compile(r"(?<!\$)\{\{|\{%|\[\[")
 SKIP_DIRS = {".terraform", ".git", "build", "__pycache__"}
+PLACEHOLDER = "SET-BEFORE-DEPLOY"
 
 
 def read_answers(project: Path) -> dict:
@@ -50,7 +55,12 @@ def read_answers(project: Path) -> dict:
 
 def template_syntax(project: Path):
     leftovers = []
-    for path in project.rglob("*"):
+    if read_answers(project).get("infra_only") == "true":
+        scanned = [project / p for p in render.INFRA_ONLY_FILES.values()]
+        paths = dict.fromkeys(f for p in scanned for f in (p.rglob("*") if p.is_dir() else [p]))
+    else:
+        paths = project.rglob("*")
+    for path in paths:
         parts = path.relative_to(project).parts
         if not path.is_file() or any(p in SKIP_DIRS for p in parts):
             continue
@@ -60,6 +70,17 @@ def template_syntax(project: Path):
         return check.CheckResult("template-syntax", ".", "FAIL", ", ".join(leftovers),
                                  "render again with every answer supplied; do not hand-edit placeholders")
     return check.CheckResult("template-syntax", ".", "PASS")
+
+
+def placeholders(project: Path):
+    found = [f"{path.relative_to(project).as_posix()}:{n}"
+             for path in sorted((project / "infra").rglob("*.tfvars"))
+             if not any(p in SKIP_DIRS for p in path.relative_to(project).parts)
+             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if PLACEHOLDER in line]
+    if found:
+        return check.CheckResult("placeholders", ".", "FAIL", ", ".join(found),
+                                 f"ask the user for each value and replace {PLACEHOLDER}; do not invent one")
+    return check.CheckResult("placeholders", ".", "PASS")
 
 
 def harness_installed(project: Path):
@@ -98,7 +119,8 @@ def main(argv=None):
 
     project = args.project.resolve()
     tools = {tool: check.resolve_tool(tool, None) for tool in ("terraform", "tflint", "checkov")}
-    results = [template_syntax(project), runtime_profile(project, args.today), harness_installed(project)]
+    results = [template_syntax(project), placeholders(project), runtime_profile(project, args.today),
+               harness_installed(project)]
     results += check.Checker(project, check.default_harness_dir(project), tools).run_all()
     report = check.report_dict(results)
 

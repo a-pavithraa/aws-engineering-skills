@@ -20,3 +20,9 @@ Date: 2026-11-08. Plan Task 1. Status: **candidate** until Task 6 sandbox eviden
 ## Gate implemented
 
 `skills/creating-aws-projects/scripts/profiles.py`; tests `tests/scripts/test_profiles.py` (preview, deprecated, inside-runway, stale source, missing date, missing fields, supported-without-evidence, unknown combinations). Copier `choices` restrict `runtime` and `architecture` to this profile's values; cross-field validators in `copier.yml` are tested by `tests/scripts/test_template_render.py`.
+
+## Amendment 2026-12-11: an app's own image is gated on the infrastructure
+
+`render.py ecs-web <repo> --infra-only` deploys an existing app's own image. The profile's runtime half (base image, patch owner, deprecation date, the stub's logging and `/hello`) describes the template's app, which this mode does not ship, so it says nothing about that image. The infrastructure half (Express Mode, IAM, secrets, alarms, `arm64`, the tested region) still holds whatever the image contains.
+
+So the runtime is recorded as `app`, and `profiles.resolve` with runtime `app` matches any profile of the pattern, architecture and packaging, keeps the region and evidence checks and skips the runtime lifecycle checks. Only `container` packaging accepts `app`: the other patterns build their artifact from the template's app. Start-up time against the health checks and memory under the task limit belong to the app; the first deploy and `verify_deployment.py` prove them, not the gate. Found when a Spring Boot 4 / Java 25 service stopped at the gate for a runtime the infrastructure never sees.

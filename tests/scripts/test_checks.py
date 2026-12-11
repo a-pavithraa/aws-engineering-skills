@@ -345,6 +345,12 @@ class FixtureTest(Workdir):
         self.assertEqual(["aws_ecs_task_definition.app"], [f["resource"] for f in findings(report, "HARNESS_AWS_12")],
                          result.stdout[-3000:])
 
+    def test_database_password_from_terraform_fails_and_a_managed_or_write_only_one_passes(self):
+        result, report = run(CHECK, str(self.fixture("db-password-in-state")), "--json")
+
+        self.assertEqual(["aws_db_instance.generated", "aws_rds_cluster.from_variable"],
+                         sorted(f["resource"] for f in findings(report, "HARNESS_AWS_13")), result.stdout[-3000:])
+
     def test_skip_without_a_reason_fails_and_one_with_a_reason_passes(self):
         project = self.fixture("lambda-cross-file")
         (project / "queues.tf").write_text(

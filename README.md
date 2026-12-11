@@ -35,7 +35,7 @@ Creates a new AWS application from a tested Copier template. Each template has a
 | `network` (VPC from `terraform-aws-modules/vpc`, own state, subnet IDs in SSM) | Template exists. Sandbox evidence: `docs/evidence/task-9-network-sandbox`. The profile stays `candidate` until a person reviews the evidence. |
 | `alb-ec2` (Application Load Balancer, Auto Scaling group, AL2023 arm64, Python 3.13) | Template exists. Sandbox evidence: `docs/evidence/task-9-ec2-sandbox`. The profile stays `candidate` until a person reviews the evidence. The `instance` field and the multi-instance probe came later: they are unit-tested only, not yet verified in a sandbox account. |
 
-The skill renders only runtime profiles that pass the gate in `scripts/profiles.py`. `scripts/render.py` refuses an existing directory. `scripts/check_new_project.py` checks the result.
+The skill renders only runtime profiles that pass the gate in `scripts/profiles.py`. `scripts/render.py` refuses an existing directory, except `ecs-web` with `--infra-only`, which adds `infra/`, the runbook and the probe to an existing containerised app and refuses to overwrite any of them. Unit-tested only; no sandbox run yet. `scripts/check_new_project.py` checks the result.
 
 ### `aws-iac-team-harness`
 

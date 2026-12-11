@@ -437,6 +437,170 @@ class EcsWebTemplateTest(Workdir):
         self.assertEqual("ecs-web.python3.13-arm64-container", json.loads(result.stdout)["profile_id"])
 
 
+class EcsWebInfraOnlyTest(Workdir):
+    ANSWERS = {**ECS_VALID, "container_port": 8081, "health_check_path": "/actuator/health/readiness"}
+
+    def existing_app(self):
+        app = self.tmp / "app"
+        (app / "src").mkdir(parents=True)
+        (app / "src" / "Main.java").write_text("class Main {}", encoding="utf-8")
+        (app / "README.md").write_text("# the app's own readme", encoding="utf-8")
+        (app / "Taskfile.yml").write_text("cmds: ['{{.MVNW}} verify']", encoding="utf-8")
+        return app
+
+    def render(self, dest, answers=None, *extra):
+        path = self.tmp / "answers.json"
+        path.write_text(json.dumps(answers or self.ANSWERS), encoding="utf-8")
+        return run_render(*extra or ("ecs-web",), str(dest), "--infra-only", "--answers", str(path),
+                          "--today", "2026-11-09")
+
+    def test_adds_infra_and_leaves_the_app_untouched(self):
+        app = self.existing_app()
+        before = tree_digest(app)
+
+        result = self.render(app)
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["infra_only"])
+        after = tree_digest(app)
+        self.assertEqual(before, {k: v for k, v in after.items() if k in before})
+        added = {k.split("/")[0] for k in set(after) - set(before)}
+        self.assertEqual({"infra", "docs", ".verify", ".copier-answers.yml"}, added)
+        for absent in ("Dockerfile", "build_image.sh", ".dockerignore", ".gitignore"):
+            self.assertFalse((app / absent).exists(), absent)
+        self.assertFalse((app / "app").exists())
+
+    def test_answers_reach_the_tfvars_the_probe_and_the_docs(self):
+        app = self.existing_app()
+        self.render(app)
+
+        tfvars = (app / "infra" / "envs" / "dev.tfvars").read_text(encoding="utf-8")
+        self.assertIn("container_port     = 8081\n", tfvars)
+        self.assertIn('health_check_path  = "/actuator/health/readiness"\n', tfvars)
+        probes = json.loads((app / ".verify" / "probes.json").read_text(encoding="utf-8"))["probes"]
+        self.assertEqual([{"name": "health", "method": "GET", "path": "/actuator/health/readiness",
+                           "expect_status": 200}], probes)
+        readme = (app / "infra" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("`GET /actuator/health/readiness` on port 8081", readme)
+        self.assertIn("x-correlation-id", readme)
+        self.assertNotIn("build_image.sh", readme)
+        self.assertNotIn("/hello", readme + (app / "docs" / "runbook.md").read_text(encoding="utf-8"))
+        self.assertIn("infra_only: true", (app / ".copier-answers.yml").read_text(encoding="utf-8"))
+
+    def test_terraform_state_and_verifier_results_are_ignored(self):
+        app = self.existing_app()
+        self.render(app)
+
+        self.assertIn("*.tfstate", (app / "infra" / ".gitignore").read_text(encoding="utf-8"))
+        self.assertIn(".terraform/", (app / "infra" / ".gitignore").read_text(encoding="utf-8"))
+        self.assertEqual("results/\n", (app / ".verify" / ".gitignore").read_text(encoding="utf-8"))
+
+    def test_no_template_syntax_left_in_what_it_wrote(self):
+        app = self.existing_app()
+        self.render(app)
+
+        sys.path.insert(0, str(SKILL / "scripts"))
+        from check_new_project import template_syntax
+
+        self.assertEqual("PASS", template_syntax(app).status, template_syntax(app).detail)
+        (app / "infra" / "leftover.tf").write_text("x = {{ y }}", encoding="utf-8")
+        self.assertEqual("infra/leftover.tf", template_syntax(app).detail)
+
+    def test_a_value_left_for_the_user_fails_the_check(self):
+        app = self.existing_app()
+        self.render(app)
+
+        sys.path.insert(0, str(SKILL / "scripts"))
+        from check_new_project import placeholders
+
+        self.assertEqual("PASS", placeholders(app).status, placeholders(app).detail)
+        tfvars = app / "infra" / "envs" / "dev.tfvars"
+        lines = tfvars.read_text(encoding="utf-8").count("\n")
+        with tfvars.open("a", encoding="utf-8") as f:
+            f.write('app_environment = {\n  DB_URL = "SET-BEFORE-DEPLOY"\n}\n')
+        result = placeholders(app)
+        self.assertEqual("FAIL", result.status)
+        self.assertEqual(f"infra/envs/dev.tfvars:{lines + 2}", result.detail)
+
+    def test_refuses_a_repository_that_already_has_infra(self):
+        app = self.existing_app()
+        (app / "infra").mkdir()
+        before = tree_digest(app)
+
+        result = self.render(app)
+
+        self.assertEqual(3, result.returncode)
+        self.assertIn("infra", result.stderr)
+        self.assertEqual(before, tree_digest(app))
+
+    def test_refuses_a_destination_that_does_not_exist(self):
+        result = self.render(self.tmp / "missing")
+
+        self.assertEqual(3, result.returncode)
+        self.assertFalse((self.tmp / "missing").exists())
+
+    def test_refuses_patterns_whose_artifact_comes_from_the_template(self):
+        app = self.existing_app()
+
+        result = self.render(app, VALID, "apigw-lambda")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn("--infra-only supports ecs-web", result.stderr)
+
+    def test_invalid_answers_leave_the_app_as_it_was(self):
+        app = self.existing_app()
+        before = tree_digest(app)
+
+        result = self.render(app, {**self.ANSWERS, "public_reason": ""})
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(before, tree_digest(app))
+        self.assertEqual({"app", "answers.json"}, {p.name for p in self.tmp.iterdir()})
+
+    def test_a_full_render_keeps_the_stub_port_and_path(self):
+        dest = self.tmp / "out"
+
+        for answer in ({"container_port": 8081}, {"health_check_path": "/ready"}):
+            with self.subTest(answer=answer):
+                result = copier_copy({**ECS_VALID, **answer}, dest, ECS_TEMPLATE)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("needs infra_only", result.stderr + result.stdout)
+
+    def test_records_the_apps_own_runtime_not_the_template_stub(self):
+        app = self.existing_app()
+
+        result = self.render(app)
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("runtime: app", (app / ".copier-answers.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("python3.13", (app / "infra" / "README.md").read_text(encoding="utf-8"))
+
+    def test_refuses_a_runtime_in_the_answers(self):
+        app = self.existing_app()
+        before = tree_digest(app)
+
+        result = self.render(app, {**self.ANSWERS, "runtime": "python3.13"})
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn("leave runtime out", result.stderr)
+        self.assertEqual(before, tree_digest(app))
+
+    def test_a_full_render_refuses_the_app_runtime(self):
+        result = copier_copy({**ECS_VALID, "runtime": "app"}, self.tmp / "out", ECS_TEMPLATE)
+
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("runtime: app goes with infra_only", result.stderr + result.stdout)
+
+    def test_infra_only_in_the_answers_without_the_flag_is_refused(self):
+        path = self.tmp / "answers.json"
+        path.write_text(json.dumps({**ECS_VALID, "infra_only": True}), encoding="utf-8")
+
+        result = run_render("ecs-web", str(self.tmp / "new"), "--answers", str(path), "--today", "2026-11-09")
+
+        self.assertEqual(1, result.returncode)
+        self.assertFalse((self.tmp / "new").exists())
+
+
 class StepFunctionsTemplateTest(Workdir):
     def assert_rejected(self, overrides, answer):
         dest = self.tmp / "out"

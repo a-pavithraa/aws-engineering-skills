@@ -76,6 +76,13 @@ Prerequisite: the account's API Gateway CloudWatch role (`aws apigateway get-acc
 | `network_name` | a `network` project's `<project>-<environment>` | none | Required unless `subnet_ids` is given; the default VPC is not used |
 | `subnet_ids` | comma-separated subnet IDs in two or more zones | empty | Only when there is no `network` project |
 | `secret_names` | comma-separated upper-case names, such as `DB_PASSWORD,API_TOKEN` | empty | One Secrets Manager secret, one JSON key per name, injected through the task's `secret` block; the value is set with the AWS CLI, never in Terraform |
+| `container_port` | 1024-65535 | `8080` | Another port only with `--infra-only`: the template's app listens on 8080 |
+| `health_check_path` | absolute path, no query string | `/health` | Another path only with `--infra-only`. It must answer 200 with a JSON object; the probe calls it |
+| `infra_only` | set by `render.py --infra-only` | `false` | Refused in the answers file |
+
+### ecs-web in an existing app (`--infra-only`)
+
+`render.py ecs-web <repo> --infra-only` writes `infra/` (with its own `.gitignore` for state and plans), `infra/README.md`, `docs/runbook.md`, `.verify/probes.json` and `.copier-answers.yml`, and nothing else. It refuses when any of them exists. The app keeps its own image build, which must produce `linux/arm64`. The probe calls `health_check_path` once; it cannot check the source hash or which task answered, as the template's `/hello` does. The verifier's probe and logs checks need the app to echo `x-correlation-id` and log it as `correlation_id` in a JSON line. It is the only pattern with this mode: the Lambda and EC2 patterns build their artifact from the template's app. The runtime is recorded as `app`, and the profile gate checks only what the infrastructure depends on: the pattern, `arm64` and a tested region. The runtime lifecycle in the profile describes the template's app, so it is skipped. A JVM, Node or Go image is accepted alike; its start-up time and memory are proved by the first deploy, not by the gate. Infra-only renders are unit-tested; none has been deployed yet.
 
 `GET /hello` in `ecs-web` and `alb-ec2` returns `instance` (the ECS task ID or EC2 instance ID), and the probe in `.verify/probes.json` sends it 10 times and needs two instances to answer and agree. This is unit-tested only; no sandbox run has shown it yet.
 

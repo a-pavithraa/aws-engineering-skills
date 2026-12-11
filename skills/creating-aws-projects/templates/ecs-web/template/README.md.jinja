@@ -1,6 +1,6 @@
-# {{ project_name }}
+# {{ project_name }}{% if infra_only %} infrastructure{% endif %}
 
-HTTP service on ECS Fargate (`{{ runtime }}`, `{{ architecture }}`, container), generated from the `ecs-web` template. ECS Express Mode runs it behind an HTTPS load balancer. The service has no authentication: {{ public_reason }}.
+{% if infra_only %}Infrastructure for this repository's HTTP service on ECS Fargate (the app's own `{{ architecture }}` image), rendered from the `ecs-web` template with `--infra-only`. The template wrote `infra/`, `docs/runbook.md`, `.verify/` and `.copier-answers.yml`; everything else is the app's. ECS Express Mode runs the app behind an HTTPS load balancer. The load balancer authenticates no one: {{ public_reason }}. Run the commands below from the repository root.{% else %}HTTP service on ECS Fargate (`{{ runtime }}`, `{{ architecture }}`, container), generated from the `ecs-web` template. ECS Express Mode runs it behind an HTTPS load balancer. The service has no authentication: {{ public_reason }}.{% endif %}
 
 ## How it works
 
@@ -11,12 +11,12 @@ Terraform owns the image repository, the cluster, the log group, the IAM roles, 
 | Image | by digest (`image_digest`) | A tag can move; a digest names one image |
 | CPU, memory | {{ cpu }}, {{ memory }} MiB | Fargate sizes |
 | Tasks | {{ min_tasks }} to {{ max_tasks }}, scaled on average CPU 60 % | {% if min_tasks == 1 %}One by decision: {{ single_task_reason }}{% else %}Two or more, so two copies meet from the first deploy, not first in a production rollout{% endif %} |
-| Health check | `GET /health` | The load balancer replaces a task that fails it |
+| Health check | `GET {{ health_check_path }}` on port {{ container_port }} | The load balancer replaces a task that fails it. An app that starts slowly may fail its first checks; a sandbox deploy shows whether it does |
 | Rollout | canary, set by Express Mode | Apply waits for a steady state, so a rollout that never becomes healthy fails the apply |
 
 ## Two copies at once
 
-{% if min_tasks == 1 %}This service runs one task by decision: {{ single_task_reason }}. A rollout still runs the old and the new task together: Express Mode starts the new tasks, shifts traffic in a canary and only then stops the old ones. For those minutes, anything a task keeps in memory (timers, rate limits, caches, sessions) exists twice, and requests reach either copy.{% else %}The service runs at least {{ min_tasks }} tasks, and a rollout runs the old and the new tasks together. Anything a task keeps in memory (timers, rate limits, caches, sessions) exists once per task, and the load balancer sends each request to any of them. Keep shared state outside the task.{% endif %} `GET /hello` returns `instance`, the task ID, so the verifier can show that more than one task answered and that they agree.
+{% if min_tasks == 1 %}This service runs one task by decision: {{ single_task_reason }}. A rollout still runs the old and the new task together: Express Mode starts the new tasks, shifts traffic in a canary and only then stops the old ones. For those minutes, anything a task keeps in memory (timers, rate limits, caches, sessions) exists twice, and requests reach either copy.{% else %}The service runs at least {{ min_tasks }} tasks, and a rollout runs the old and the new tasks together. Anything a task keeps in memory (timers, rate limits, caches, sessions) exists once per task, and the load balancer sends each request to any of them. Keep shared state outside the task.{% endif %}{% if infra_only %} The probe calls `{{ health_check_path }}` only, so the verifier cannot show which task answered. Scheduled jobs run once per task: give them a shared lock, or they run twice.{% else %} `GET /hello` returns `instance`, the task ID, so the verifier can show that more than one task answered and that they agree.{% endif %}
 
 Express Mode deploys only canary rollouts. A WAF, load balancer access logs and your own listener rules can be set on the load balancer outside Terraform, but they then apply to every service sharing it and the AWS provider gives no ARN to manage them from here (none up to 6.75; tracked in hashicorp/terraform-provider-aws#49359). If you need one of them, this template is the wrong start.
 
@@ -30,7 +30,7 @@ Terraform reads these and never changes them. Destroying this project leaves the
 | --- | --- | --- |
 | VPC, subnets, internet gateway, route tables | the `network` project{% if network_name %} `{{ network_name }}`{% endif %}, or your platform team | `network_name` (SSM) or `subnet_ids`; the plan checks that the subnets share one VPC and span two zones |
 | Extra task security groups | whoever made them | `security_group_ids` |
-| Base image `python:3.13-slim` | Docker Hub, pinned by digest in the `Dockerfile` | `docker buildx build` |
+{% if infra_only %}| The image and its base image | this repository's build | `image_digest` |{% else %}| Base image `python:3.13-slim` | Docker Hub, pinned by digest in the `Dockerfile` | `docker buildx build` |{% endif %}
 | IAM policy `AmazonECSInfrastructureRoleforExpressGatewayServices` | AWS (managed policy) | attached to the infrastructure role |
 
 Express Mode's load balancer, target groups and certificate are different: the service owns them, and deleting it deletes them.
@@ -39,11 +39,11 @@ Express Mode's load balancer, target groups and certificate are different: the s
 
 | Path | What |
 | --- | --- |
-| `app/server.py` | The service. Standard library only; one JSON log line per request |
+{% if not infra_only %}| `app/server.py` | The service. Standard library only; one JSON log line per request |
 | `app/tests/` | Unit and local HTTP tests (stdlib `unittest`) |
 | `Dockerfile` | Image build; base image pinned by digest |
 | `build_image.sh` | Builds and pushes the image, prints its digest |
-| `infra/` | Terraform root: repository, cluster, log group, IAM, Express service, alarms |
+{% endif %}| `infra/` | Terraform root: repository, cluster, log group, IAM, Express service, alarms |
 | `infra/envs/{{ environment }}.tfvars` | Values for the `{{ environment }}` environment |
 | `infra/tests/plan.tftest.hcl` | Mocked tests; no AWS credentials needed |
 | `.verify/probes.json` | Requests the deployment verifier sends after a deploy |
@@ -51,13 +51,13 @@ Express Mode's load balancer, target groups and certificate are different: the s
 
 ## Prerequisites
 
-Python 3.13, Terraform ≥ 1.10 (tested with 1.14.4), Docker with `buildx` for `linux/arm64`, and the AWS CLI. {% if backend == 's3' %}The state bucket `{{ state_bucket }}` must exist before `init`; state locking uses the S3 lock file.{% else %}State is local (`infra/terraform.tfstate`): fine for a sandbox, not for a team. Switch to an S3 backend before sharing.{% endif %}
+{% if infra_only %}Terraform ≥ 1.10 (tested with 1.14.4), the AWS CLI, and an image build that produces `linux/arm64`: the service runs on ARM64, and an x86 image fails only when a task starts.{% else %}Python 3.13, Terraform ≥ 1.10 (tested with 1.14.4), Docker with `buildx` for `linux/arm64`, and the AWS CLI.{% endif %} {% if backend == 's3' %}The state bucket `{{ state_bucket }}` must exist before `init`; state locking uses the S3 lock file.{% else %}State is local (`infra/terraform.tfstate`): fine for a sandbox, not for a team. Switch to an S3 backend before sharing.{% endif %}
 
 ## Test
 
 ```bash
-python -m unittest discover -s app/tests
-terraform -chdir=infra init -backend=false
+{% if not infra_only %}python -m unittest discover -s app/tests
+{% endif %}terraform -chdir=infra init -backend=false
 terraform -chdir=infra test
 ```
 
@@ -85,7 +85,19 @@ The first deploy has two steps, because the image needs the repository and the s
 
    Without a value for every key, ECS cannot start a task, and the deploy in step 3 fails. To change a value later, run `put-secret-value` again, then start new tasks (`aws ecs update-service --force-new-deployment`): running tasks keep the value they started with.
 
-{% endif %}2. Build and push the image. The source hash goes into the image, and the service returns it. The script stops at the first failure and prints only the new image's digest:
+{% endif %}{% if infra_only %}2. Build a `linux/arm64` image of the app, push it to the repository under a new tag (tags are immutable), and read its digest:
+
+   ```bash
+   REPO=$(terraform -chdir=infra output -raw ecr_repository_url)
+   aws ecr get-login-password --region {{ aws_region }} | docker login --username AWS --password-stdin "${REPO%%/*}"
+   # build and tag "$REPO:$TAG" for linux/arm64, push it, then:
+   DIGEST=$(aws ecr describe-images --region {{ aws_region }} --repository-name "${REPO#*/}" \
+     --image-ids imageTag=$TAG --query 'imageDetails[0].imageDigest' --output text)
+   ```
+
+   If `DIGEST` is empty, stop: do not plan with an empty digest, which removes the service.
+
+{% else %}2. Build and push the image. The source hash goes into the image, and the service returns it. The script stops at the first failure and prints only the new image's digest:
 
    ```bash
    DIGEST=$(bash build_image.sh)
@@ -94,7 +106,7 @@ The first deploy has two steps, because the image needs the repository and the s
 
    If it prints nothing or fails, stop: do not plan with an empty digest, which removes the service. The tag names both `app/` and the `Dockerfile`, so a new base image gets a new tag.
 
-3. Deploy that digest from a saved plan, and read the plan before applying it:
+{% endif %}3. Deploy that digest from a saved plan, and read the plan before applying it:
 
    ```bash
    terraform -chdir=infra plan -var-file=envs/{{ environment }}.tfvars -var image_digest=$DIGEST -out=tfplan
@@ -108,15 +120,17 @@ Later deploys repeat steps 2 and 3. Put `image_digest` in the tfvars file, or ev
 
 ## Secrets and settings
 
-Secrets go in `secret_names` (in `infra/envs/{{ environment }}.tfvars`): each name is one JSON key of the secret `{{ project_name }}-{{ environment }}/app`, injected through the task's `secret` block. Plain settings go in `app_environment`. Anyone who can describe the task definition can read those, so the plan rejects a name in both, or a name that looks like a secret (`PASSWORD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `PRIVATE_KEY`, `API_KEY`). `GET /hello` lists the secret names the task received, never the values, and the verifier checks the list.
+Secrets go in `secret_names` (in `infra/envs/{{ environment }}.tfvars`): each name is one JSON key of the secret `{{ project_name }}-{{ environment }}/app`, injected through the task's `secret` block. Plain settings go in `app_environment`. Anyone who can describe the task definition can read those, so the plan rejects a name in both, or a name that looks like a secret (`PASSWORD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `PRIVATE_KEY`, `API_KEY`).{% if not infra_only %} `GET /hello` lists the secret names the task received, never the values, and the verifier checks the list.{% endif %}
 
 ## Verify
 
-A deploy is not working until the verifier says so. It checks the account and region. It then checks that every running task runs `image_digest`, that the rollout is complete and that every target is healthy. It calls `GET /hello` several times: every response's `source_sha256` must equal this checkout's `app/`, the responses must agree, and{% if min_tasks == 1 %} with one task the check that two tasks answered is `UNVERIFIED`{% else %} at least two tasks (`instance`) must answer{% endif %}. `UNVERIFIED` is not a pass.
+{% if infra_only %}A deploy is not working until the verifier says so. It checks the account and region, that every running task runs `image_digest`, that the rollout is complete and that every target is healthy. It then calls `GET {{ health_check_path }}` with an `x-correlation-id` header and finds that ID in the logs. The app must answer with a JSON object, echo the header and log it as `correlation_id` in a JSON line; otherwise the probe or the logs check fails. That is the app's contract with the verifier, not a fault in the deploy. It does not check which source the tasks run: that is what `image_digest` records.
+
+{% else %}A deploy is not working until the verifier says so. It checks the account and region. It then checks that every running task runs `image_digest`, that the rollout is complete and that every target is healthy. It calls `GET /hello` several times: every response's `source_sha256` must equal this checkout's `app/`, the responses must agree, and{% if min_tasks == 1 %} with one task the check that two tasks answered is `UNVERIFIED`{% else %} at least two tasks (`instance`) must answer{% endif %}. `UNVERIFIED` is not a pass.
 
 To see a rollout from the client side, run `verify_deployment.py watch-rollout` while the apply runs: it sends the probes until the rollout completes and reports which tasks and which `source_sha256` values answered. Old and new both answering is the expected overlap; any failed request fails it.
 
-`verify_deployment.py prove-alarms` sets each alarm to ALARM and back and fails when its notification cannot be published. Everyone subscribed to the alarm topic gets two messages per alarm, so run it in a sandbox or warn them.
+{% endif %}`verify_deployment.py prove-alarms` sets each alarm to ALARM and back and fails when its notification cannot be published. Everyone subscribed to the alarm topic gets two messages per alarm, so run it in a sandbox or warn them.
 
 ## Logs in Kibana, Grafana or Splunk
 

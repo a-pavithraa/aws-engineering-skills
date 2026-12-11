@@ -1,0 +1,24 @@
+metadata:
+  id: "HARNESS_AWS_13"
+  name: "Database master password set in Terraform: the value is stored in plain text in the state and the plan. Set manage_master_user_password = true (RDS keeps it in Secrets Manager), or use the write-only password_wo / master_password_wo"
+  category: "SECRETS"
+definition:
+  and:
+    - cond_type: "filter"
+      attribute: "resource_type"
+      value:
+        - "aws_db_instance"
+        - "aws_rds_cluster"
+      operator: "within"
+    - cond_type: "attribute"
+      resource_types:
+        - "aws_db_instance"
+        - "aws_rds_cluster"
+      attribute: "password"
+      operator: "not_exists"
+    - cond_type: "attribute"
+      resource_types:
+        - "aws_db_instance"
+        - "aws_rds_cluster"
+      attribute: "master_password"
+      operator: "not_exists"

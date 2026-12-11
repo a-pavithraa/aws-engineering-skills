@@ -1,6 +1,14 @@
 {
   "probes": [
-    {
+{% if infra_only %}    {
+      "name": "health",
+      "method": "GET",
+      "path": "{{ health_check_path }}",
+      "expect_status": 200
+    }
+  ]
+}
+{% else %}    {
       "name": "hello",
       "method": "GET",
       "path": "/hello",
@@ -15,3 +23,4 @@
     }
   ]
 }
+{% endif %}

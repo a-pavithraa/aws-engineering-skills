@@ -182,6 +182,46 @@ run "rejects_a_tag_instead_of_a_digest" {
   expect_failures = [var.image_digest]
 }
 
+run "an_existing_app_sets_its_port_and_health_path" {
+  command = plan
+
+  variables {
+    image_digest      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    container_port    = 8081
+    health_check_path = "/actuator/health/readiness"
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.web[0].primary_container[0].container_port == 8081
+    error_message = "The service must send traffic to the port the app listens on."
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.web[0].health_check_path == "/actuator/health/readiness"
+    error_message = "The load balancer must check the app's own health path."
+  }
+}
+
+run "rejects_a_health_path_with_a_query_string" {
+  command = plan
+
+  variables {
+    health_check_path = "/health?full=true"
+  }
+
+  expect_failures = [var.health_check_path]
+}
+
+run "rejects_a_privileged_port" {
+  command = plan
+
+  variables {
+    container_port = 80
+  }
+
+  expect_failures = [var.container_port]
+}
+
 run "rejects_memory_fargate_does_not_accept" {
   command = plan
 

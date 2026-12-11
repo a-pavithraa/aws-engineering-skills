@@ -2,7 +2,7 @@
 
 Alarms notify the SNS topic `{{ project_name }}-{{ environment }}-alarms`.{% if alarm_email %} Email `{{ alarm_email }}` is subscribed. The subscription does nothing until someone clicks the confirmation link in the email from AWS.{% else %} Nothing is subscribed to it yet. Add a subscription, or no one is told when an alarm fires.{% endif %}
 
-Logs: `/ecs/{{ project_name }}-{{ environment }}` ({{ log_retention_days }} days). Each request, except `/health`, logs one JSON line with `status`, `path`, `correlation_id` and the load balancer's `trace_id`.
+Logs: `/ecs/{{ project_name }}-{{ environment }}` ({{ log_retention_days }} days). {% if infra_only %}What the app logs is the app's: the verifier needs one JSON line per request with `correlation_id`.{% else %}Each request, except `/health`, logs one JSON line with `status`, `path`, `correlation_id` and the load balancer's `trace_id`.{% endif %}
 
 Find one request, in Logs Insights on the log group:
 
@@ -20,16 +20,20 @@ Express Mode also creates its own alarm that watches each rollout. ECS uses it t
 
 ## Two tasks at once
 
-{% if min_tasks == 1 %}The service runs one task by decision ({{ single_task_reason }}), but each rollout runs the old and the new task together for several minutes.{% else %}The service runs at least {{ min_tasks }} tasks, and each rollout adds new tasks before it stops the old ones.{% endif %} A fault that appears only during deploys, such as doubled timers, a limit that lets twice the traffic through or two caches that disagree, comes from state kept in a task. `GET /hello` returns `instance` (the task ID); `verify_deployment.py watch-rollout` lists the tasks that answered during a rollout.
+{% if min_tasks == 1 %}The service runs one task by decision ({{ single_task_reason }}), but each rollout runs the old and the new task together for several minutes.{% else %}The service runs at least {{ min_tasks }} tasks, and each rollout adds new tasks before it stops the old ones.{% endif %} A fault that appears only during deploys, such as doubled timers, a limit that lets twice the traffic through or two caches that disagree, comes from state kept in a task.{% if not infra_only %} `GET /hello` returns `instance` (the task ID); `verify_deployment.py watch-rollout` lists the tasks that answered during a rollout.{% endif %}
 
 ## A rollout that fails
 
-Apply waits for a steady state. If the new image never passes `GET /health`, the apply fails and the earlier image keeps serving. Check the service events, then run the verifier: it reports which digest the tasks run. Terraform state then holds the failed digest. Plan again with the digest that works.
+Apply waits for a steady state. If the new image never passes `GET {{ health_check_path }}` on port {{ container_port }}, the apply fails and the earlier image keeps serving. Check the service events, then run the verifier: it reports which digest the tasks run. Terraform state then holds the failed digest. Plan again with the digest that works.
 
 ## A task that cannot read its secret
 
 The service events and the stopped task show `ResourceInitializationError: unable to pull secrets or registry auth`, and no log line from the app. The secret has no value, lacks a key that `secret_names` lists, or was deleted. Check it: `aws secretsmanager get-secret-value --secret-id {{ project_name }}-{{ environment }}/app --query SecretString` and compare its keys with `secret_names`. Set the value with `put-secret-value`, then `aws ecs update-service --force-new-deployment`.
 
-## Patch the base image
+{% if infra_only %}## Patch the base image
+
+The base image is the app's build's. When it gets a security fix, build a new image, push it under a new tag and deploy its digest.
+{% else %}## Patch the base image
 
 The `Dockerfile` pins `python:3.13-slim` by digest, so security fixes do not arrive on their own. When a new digest ships, update the `FROM` line, run `bash build_image.sh` and deploy the digest it prints. The new `Dockerfile` gives the image a new tag. Python 3.13 reaches end of life in October 2029.
+{% endif %}

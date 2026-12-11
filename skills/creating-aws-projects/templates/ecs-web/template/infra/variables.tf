@@ -87,6 +87,28 @@ variable "memory" {
   }
 }
 
+variable "container_port" {
+  description = "Port the container listens on. The load balancer sends traffic and health checks to it."
+  type        = number
+  default     = 8080
+
+  validation {
+    condition     = var.container_port >= 1024 && var.container_port <= 65535 && floor(var.container_port) == var.container_port
+    error_message = "container_port: a whole number from 1024 to 65535."
+  }
+}
+
+variable "health_check_path" {
+  description = "Path the load balancer checks. A task that does not answer it with 200 is replaced."
+  type        = string
+  default     = "/health"
+
+  validation {
+    condition     = can(regex("^/[A-Za-z0-9/_.-]*$", var.health_check_path))
+    error_message = "health_check_path: an absolute path such as /health or /actuator/health/readiness, without a query string."
+  }
+}
+
 variable "min_tasks" {
   description = "Fewest tasks the service runs. Two by default: every rollout runs old and new tasks together, so the code meets two copies anyway."
   type        = number

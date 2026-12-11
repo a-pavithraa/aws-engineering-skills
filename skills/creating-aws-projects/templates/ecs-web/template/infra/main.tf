@@ -2,7 +2,6 @@ locals {
   name           = "${var.project_name}-${var.environment}"
   service_name   = "${local.name}-web"
   deploy_service = var.image_digest != ""
-  container_port = 8080
   environment    = merge(var.app_environment, length(var.secret_names) > 0 ? { SECRET_NAMES = join(",", var.secret_names) } : {})
   subnet_ids     = length(var.subnet_ids) > 0 ? var.subnet_ids : split(",", nonsensitive(data.aws_ssm_parameter.public_subnets[0].value))
 }
@@ -177,12 +176,12 @@ resource "aws_ecs_express_gateway_service" "web" {
   cpu                     = tostring(var.cpu)
   memory                  = tostring(var.memory)
   cpu_architecture        = "ARM64"
-  health_check_path       = "/health"
+  health_check_path       = var.health_check_path
   wait_for_steady_state   = true
 
   primary_container {
     image          = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
-    container_port = local.container_port
+    container_port = var.container_port
 
     dynamic "environment" {
       for_each = local.environment
