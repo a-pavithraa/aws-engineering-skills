@@ -36,6 +36,10 @@ INFRA_ONLY_FILES = {"infra": "infra", "README.md": "infra/README.md", "docs/runb
 
 
 def template_revision():
+    # shortcut: install.py --codex writes the copied revision; an edit made after the copy does not show.
+    copied = SKILL / ".revision"
+    if copied.is_file():
+        return copied.read_text(encoding="utf-8").strip() + "+copied"
     try:
         head = subprocess.run(["git", "-C", str(SKILL), "rev-parse", "HEAD"],
                               capture_output=True, text=True, check=True).stdout.strip()
@@ -92,6 +96,13 @@ def main(argv=None):
         answers["infra_only"], answers["runtime"] = True, profiles.APP_RUNTIME
     elif answers.get("infra_only"):
         print("infra_only is set by --infra-only, not in the answers", file=sys.stderr)
+        return 1
+    # Copier drops an answer it has no question for, so a misplaced setting would vanish without a word.
+    unknown = sorted(set(answers) - set(template_defaults(template)))
+    if unknown:
+        print(f"{args.pattern} asks no question for {', '.join(unknown)}. Set a Terraform variable the template "
+              f"does not ask for (such as secret_refs or app_environment) in infra/envs/<environment>.tfvars "
+              f"after rendering", file=sys.stderr)
         return 1
     chosen = {**template_defaults(template), **answers}
 

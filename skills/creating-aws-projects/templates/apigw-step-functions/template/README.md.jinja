@@ -1,6 +1,6 @@
 # {{ project_name }}
 
-REST API → synchronous Express workflow (Step Functions), generated from the `apigw-step-functions` template. `POST /orders` starts the workflow with `StartSyncExecution` and waits for it to finish. {% if auth_mode == 'iam' %}Callers sign requests with SigV4 (IAM).{% else %}The API is public: {{ public_reason }}.{% endif %}
+REST API → synchronous Express workflow (Step Functions), generated from the `apigw-step-functions` template. `POST /orders` starts the workflow with `StartSyncExecution` and waits for it to finish. {% if auth_mode == 'iam' %}Callers sign requests with SigV4 (IAM).{% else %}The API is public: {{ public_reason.rstrip('.') }}.{% endif %}
 
 ## How it works
 

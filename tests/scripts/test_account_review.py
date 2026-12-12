@@ -67,7 +67,7 @@ class PlantedFixtureTest(unittest.TestCase):
 
     def test_denied_subscriptions_are_unverified_not_passes(self):
         report = review.build(snapshot("client_shaped"))
-        unverified = [f for f in report["findings"] if f["status"] == "UNVERIFIED"]
+        unverified = [f for f in report["findings"] if f["status"] == "UNVERIFIED" and f["rule"] != "IDLE"]
         self.assertEqual({f["name"] for f in unverified}, {"arv-alerts", "arv-nobody"})
         self.assertIn("sns:list_subscriptions_by_topic", {row["api"] for row in report["coverage"]})
 
@@ -88,10 +88,14 @@ class BlindnessTest(unittest.TestCase):
         claimed = {f["rule"] for f in report["findings"]} & {"LAMBDA_NOT_OBSERVED", "DLQ_NOT_OBSERVED", "ECS_NOT_OBSERVED"}
         self.assertEqual(claimed, set())
 
-    def test_idle_says_when_stack_membership_came_from_tags_only(self):
+    def test_without_cloudformation_a_quiet_queue_is_unchecked_and_keeps_its_other_findings(self):
         report = review.build(snapshot("client_shaped"))
         [idle_queue] = [f for f in report["findings"] if f["rule"] == "IDLE" and f["name"] == "arv-stack-queue"]
-        self.assertIn("stack membership from tags only", idle_queue["detail"])
+        self.assertEqual(("UNVERIFIED", 0, ""), (idle_queue["status"], idle_queue["tier"], idle_queue["fix_command"]))
+        self.assertIn("not a deletion candidate", idle_queue["detail"])
+        self.assertIn(("SQS_DLQ", "arv-stack-queue"), keys(report))
+        admin = {f["name"]: f for f in review.build(snapshot("admin"))["findings"] if f["rule"] == "SQS_DLQ"}
+        self.assertEqual("arv-stack", admin["arv-stack-queue"]["stack"])  # with access, the stack is known again
 
 
 class DenialPropertyTest(unittest.TestCase):
@@ -1053,6 +1057,86 @@ class BaselineTest(unittest.TestCase):
             review.build(snapshot("admin"), [{**self.entry(finding, "2027-01-01"), "owner": ""}])
 
 
+class ReportAccuracyTest(unittest.TestCase):
+    """What the snapshot observed stays put whatever is deferred or hidden; less access never reads as better news."""
+
+    @staticmethod
+    def entry(finding, root="111122223333:us-west-2"):
+        return {"id": finding["rule"], "root": root, "resource": finding["arn"], "owner": "team-a",
+                "reason": "accept until: migrating, TICKET-1", "expires": "2027-01-01"}
+
+    @staticmethod
+    def head(report):
+        return render.verdict([f for f in report["findings"] if not f.get("baselined")], report)[0]
+
+    def test_deferring_failures_does_not_change_what_was_observed(self):
+        plain = review.build(snapshot("client_shaped"))
+        failing = [f for f in plain["findings"] if f["tier"] == 1]
+        deferred = review.build(snapshot("client_shaped"), [self.entry(f) for f in failing])
+        count = render.plural(len({f["arn"] for f in failing}), "resource")
+
+        self.assertEqual(f"{count} failing, nobody alerted", self.head(plain))
+        self.assertEqual(f"{count} failing, nobody alerted ({len({f['arn'] for f in failing})} deferred by a decision)",
+                         self.head(deferred))
+
+    def test_a_clean_headline_needs_everything_read(self):
+        report = review.build(snapshot("client_shaped"))
+        quiet = {**report, "findings": [f for f in report["findings"] if f["tier"] not in (1, 2, 3)]}
+
+        self.assertEqual("No failures seen, but this review could not read everything: "
+                         f"{render.plural(len(report['coverage']), 'API operation')} unreadable and "
+                         f"{render.plural(len({f['arn'] for f in quiet['findings'] if f['tier'] == 0}), 'resource')} unchecked",
+                         self.head(quiet))
+        clean = {**quiet, "coverage": [], "findings": [f for f in quiet["findings"] if f["tier"] != 0]}
+        self.assertEqual("No failures, and every running resource has an alarm", self.head(clean))
+
+    def test_a_decision_on_an_unreadable_service_is_kept_not_retired(self):
+        api = next(f for f in review.build(snapshot("admin"))["findings"]
+                   if f["rule"] == "APIGW_5XX" and f["name"] == "arv-http-api")
+        elsewhere = self.entry(api, root="111122223333:eu-west-1")
+
+        report = review.build(snapshot("client_shaped"), [self.entry(api), elsewhere])
+
+        self.assertEqual([], report["retired"])
+        self.assertEqual([f"APIGW_5XX 111122223333:us-west-2 {api['arn']}"], report["unverified_decisions"])
+        self.assertIn("Decisions this review could not check (1)", render.page(report))
+
+    def test_the_page_carries_every_loaded_decision_for_the_copy(self):
+        orphan = next(f for f in review.build(snapshot("admin"))["findings"] if f["name"] == "arv-orphan")
+        elsewhere = self.entry(orphan, root="111122223333:eu-west-1")
+
+        page = render.page(review.build(snapshot("admin"), [self.entry(orphan), elsewhere]))
+
+        loaded = json.loads(page.split('<script type="application/json" id="loaded-decisions">')[1].split("</script>")[0])
+        self.assertEqual([self.entry(orphan), elsewhere], loaded)
+        self.assertIn('data-scoped="0"', page)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's merge")
+    def test_the_copy_keeps_loaded_decisions_adds_drafts_and_a_draft_replaces_its_own(self):
+        merge = "function merged(" + render.JS.split("function merged(", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        cases = """
+const a = {id: 'LAMBDA_ERRORS', root: 'r', resource: 'fn', owner: 'team-a', reason: 'accept', expires: '2027-01-01'};
+const b = {id: 'LAMBDA_NOT_OBSERVED', root: 'r', resource: 'fn', owner: 'team-b', reason: 'fix by', expires: '2027-02-01'};
+const a2 = {...a, owner: 'team-c'};
+console.log(JSON.stringify([merged([a], [], false), merged([a], [b], false), merged([a], [a2], false), merged([a], [b], true)]));
+"""
+        out = subprocess.run(["node", "-e", merge + cases], capture_output=True, text=True)
+        self.assertEqual(0, out.returncode, out.stderr)
+        untouched, added, replaced, scoped = json.loads(out.stdout)
+        a = {"id": "LAMBDA_ERRORS", "root": "r", "resource": "fn", "owner": "team-a", "reason": "accept", "expires": "2027-01-01"}
+        b = {"id": "LAMBDA_NOT_OBSERVED", "root": "r", "resource": "fn", "owner": "team-b", "reason": "fix by", "expires": "2027-02-01"}
+        self.assertEqual([[a], 1], untouched)
+        self.assertEqual([[a, b], 1], added)
+        self.assertEqual([[{**a, "owner": "team-c"}], 0], replaced)
+        self.assertEqual([[b], 0], scoped)
+
+    def test_a_routed_failure_never_claims_delivery(self):
+        self.assertIn("not verified", render.TIERS[3][1])
+        report = review.build(snapshot("client_shaped"))
+        worker = next(f for f in report["findings"] if f["name"] == "arv-worker" and f["tier"] == 3)
+        self.assertIn("delivery for this failure is not verified", worker["detail"])
+
+
 class RenderTest(unittest.TestCase):
     def test_names_are_escaped(self):
         data = snapshot("admin")
@@ -1128,7 +1212,7 @@ class RenderTest(unittest.TestCase):
         self.assertIn(f"{idle} idle or empty:", page)
         self.assertIn(f'<div id="rows" data-page="{render.PAGE["findings"]}">', page)  # 26 findings: more than a page
         alone = [f for f in open_ if f["arn"] == latest["arn"]]
-        head, last, _ = render.verdict(alone, report)
+        head, last, _ = render.verdict(alone, {**report, "findings": alone})
         self.assertEqual("1 resource failing, nobody alerted", head)
         self.assertTrue("days since" in last if len(latest["days"]) > 1 else "Most recent:" in last, last)
         self.assertEqual(("an IAM user", "the root user"), (render.caller_kind("arn:aws:iam::1:user/jo"),

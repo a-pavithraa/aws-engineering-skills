@@ -387,6 +387,68 @@ run "secrets_come_from_secrets_manager" {
   }
 }
 
+run "a_database_secret_is_read_from_the_project_that_owns_it" {
+  command = plan
+
+  variables {
+    image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    secret_names = ["JWT_SECRET"]
+    secret_refs = {
+      DB_PASSWORD = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "password" }
+      DB_USER     = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "username" }
+    }
+  }
+
+  assert {
+    condition = (
+      [for s in aws_ecs_express_gateway_service.web[0].primary_container[0].secret : "${s.name}=${s.value_from}"]
+      == ["JWT_SECRET=arn:aws:secretsmanager:us-east-1:123456789012:secret:plan-test-dev/app-AbCdEf:JWT_SECRET::",
+        "DB_PASSWORD=arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf:password::",
+      "DB_USER=arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf:username::"]
+    )
+    error_message = "A secret_refs name must be injected from its own secret's JSON key, so no one copies a rotated password by hand."
+  }
+
+  assert {
+    condition = (
+      sort(flatten([for st in data.aws_iam_policy_document.execution.statement : st.resources if contains(st.actions, "secretsmanager:GetSecretValue")]))
+      == sort(["arn:aws:secretsmanager:us-east-1:123456789012:secret:plan-test-dev/app-AbCdEf", "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf"])
+    )
+    error_message = "The execution role may read the project's secret and each referenced secret once, nothing else."
+  }
+
+  assert {
+    condition     = contains([for e in aws_ecs_express_gateway_service.web[0].primary_container[0].environment : "${e.name}=${e.value}"], "SECRET_NAMES=JWT_SECRET,DB_PASSWORD,DB_USER")
+    error_message = "SECRET_NAMES lists every injected secret."
+  }
+
+  assert {
+    condition     = output.secret_names == tolist(["JWT_SECRET", "DB_PASSWORD", "DB_USER"])
+    error_message = "The secret_names output is what the verifier expects the app to list, external secrets included."
+  }
+}
+
+run "rejects_a_secret_ref_without_a_full_arn" {
+  command = plan
+
+  variables {
+    secret_refs = { DB_PASSWORD = { secret_arn = "rds!db-1234", key = "password" } }
+  }
+
+  expect_failures = [var.secret_refs]
+}
+
+run "rejects_a_secret_ref_also_in_secret_names" {
+  command = plan
+
+  variables {
+    secret_names = ["DB_PASSWORD"]
+    secret_refs  = { DB_PASSWORD = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "password" } }
+  }
+
+  expect_failures = [var.secret_refs]
+}
+
 run "rejects_a_secret_looking_plain_setting" {
   command = plan
 

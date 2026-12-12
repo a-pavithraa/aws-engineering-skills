@@ -221,8 +221,13 @@ class ApplyHarnessTest(unittest.TestCase):
 
         self.assertEqual(0, result.returncode)
         self.assertEqual("updated", self.actions(report)["harness/.tflint.hcl"])
-        self.assertEqual((HARNESS / "assets" / "project" / "harness" / ".tflint.hcl").read_bytes(),
-                         (self.project / "harness" / ".tflint.hcl").read_bytes())
+        # A Windows checkout holds the asset with CRLF; the installer always writes LF.
+        installed = (self.project / "harness" / ".tflint.hcl").read_bytes()
+        self.assertEqual((HARNESS / "assets" / "project" / "harness" / ".tflint.hcl").read_bytes().replace(b"\r\n", b"\n"),
+                         installed)
+        self.assertNotIn(b"\r\n", installed)
+        _, again = self.apply()
+        self.assertEqual("up to date", self.actions(again)["harness/.tflint.hcl"])
 
     def test_dry_run_writes_nothing(self):
         before = snapshot(self.project)

@@ -16,7 +16,7 @@ from html import escape, unescape
 TIERS = {
     1: ("Failing, nobody alerted", "Failed in the last 7 days, and nobody is alerted."),
     2: ("Nobody would be alerted", "Running with traffic; a failure would go unnoticed."),
-    3: ("Failed, alarm routed", "Failed in the review window, and an alarm reached a confirmed subscriber. Check someone acted on it."),
+    3: ("Failed, alarm routed", "Failed in the review window, and an alert route exists. Whether an alert reached someone for this failure is not verified: check someone acted on it."),
     4: ("Configuration", "Costs money or hides problems; not urgent."),
     5: ("Idle", "No traffic, no trigger, no stack. Confirm with the owner before deleting."),
     0: ("Can't check", "This caller cannot read what decides these. They are not passes."),
@@ -369,9 +369,21 @@ function decisions(done){
   return [entries, missing.length ? '. ' + missing.length + ' skipped because owner or date is empty' : ''];
 }
 function status(text){ document.querySelectorAll('.status').forEach(s => s.textContent = text); }
+// The copy is the whole baseline: decisions it was loaded with, then the drafts, which replace a loaded decision on
+// the same finding. A scoped page holds only its own, so it copies the drafts for merging instead.
+function merged(loaded, drafts, scoped){
+  const key = e => [e.id, e.root, e.resource].join(' ');
+  const drafted = new Set(drafts.map(key));
+  const kept = scoped ? [] : loaded.filter(e => !drafted.has(key(e)));
+  return [kept.concat(drafts).sort((a, b) => (a.id + a.resource).localeCompare(b.id + b.resource)), kept.length];
+}
+const loaded = JSON.parse(document.getElementById('loaded-decisions').textContent);
+const scoped = document.body.dataset.scoped === '1';
 document.querySelectorAll('.copy-baseline').forEach(button => button.addEventListener('click', () => {
-  const [entries, skipped] = decisions('Copied: save as baseline.json');
-  status(entries.length + ' decision(s) copied; save them as baseline.json' + skipped);
+  const [drafts, skipped] = decisions('Copied: save as baseline.json');
+  const [entries, kept] = merged(loaded, drafts, scoped);
+  status(scoped ? drafts.length + ' new decision(s) copied. This page is scoped: add them to the findings in baseline.json, keeping the rest' + skipped
+                : entries.length + ' decision(s) copied (' + kept + ' from the baseline, ' + drafts.length + ' new); save them as baseline.json' + skipped);
   copyText(JSON.stringify({findings: entries}, null, 2) + '\\n', button);
 }));
 // Served by serve.py: an Agent panel. Findings and decisions are added to a message; the owner sends it; the agent
@@ -598,7 +610,7 @@ def lead(finding):
     text = finding["title"]
     if finding["rule"] in FAILURES and finding.get("last_seen"):
         text += f", last seen {finding['last_seen']}"
-        text += {1: "; nobody is alerted", 2: "; nobody is alerted", 3: "; alarm routed to a confirmed subscriber"}.get(finding["tier"], "")
+        text += {1: "; nobody is alerted", 2: "; nobody is alerted", 3: "; an alert route exists, delivery not verified"}.get(finding["tier"], "")
     return text
 
 
@@ -836,18 +848,30 @@ def named_link(f):
 
 
 def verdict(open_, report):
-    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources)."""
-    def resources(tier):
-        return len({f["arn"] for f in open_ if f["tier"] == tier})
+    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources).
+
+    The status counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
+    """
+    def resources(tier, deferred=False):
+        return len({f["arn"] for f in report["findings"] if f["tier"] == tier and (not deferred or f.get("baselined"))})
+
+    def counted(tier, text):
+        deferred = resources(tier, deferred=True)
+        return text + (f" ({deferred} deferred by a decision)" if deferred else "")
 
     one, two, three = resources(1), resources(2), resources(3)
+    unreadable, unverified = len(report.get("coverage", [])), resources(0)
     today = report["collected_at"][:10]
     if one:
-        head = f"{plural(one, 'resource')} failing, nobody alerted"
-    elif two:
-        head = f"No failures, but {plural(two, 'running resource')} with no alarm"
+        head = counted(1, f"{plural(one, 'resource')} failing, nobody alerted")
     elif three:
-        head = f"{plural(three, 'resource')} failing; the alarms reach someone"
+        head = counted(3, f"{plural(three, 'resource')} failing; an alert route exists, delivery not verified")
+    elif two:
+        head = counted(2, f"No failures, but {plural(two, 'running resource')} with no alarm")
+    elif unreadable or unverified:
+        head = ("No failures seen, but this review could not read everything: "
+                + " and ".join(part for part in (plural(unreadable, "API operation") + " unreadable" if unreadable else "",
+                                                 plural(unverified, "resource") + " unchecked" if unverified else "") if part))
     else:
         head = "No failures, and every running resource has an alarm"
     latest = sorted((f for f in open_ if f["tier"] == 1 and f.get("last_seen")),
@@ -1373,7 +1397,7 @@ QUESTIONS = {
 
 def investigation(f, account, region, day):
     """A request anyone can paste into an agent or send to the owner, built from the finding, never written by a model."""
-    route = {1: "nobody is alerted", 2: "nobody is alerted", 3: "an alarm routes to a confirmed subscriber"}.get(f["tier"], "")
+    route = {1: "nobody is alerted", 2: "nobody is alerted", 3: "an alert route exists, delivery not verified"}.get(f["tier"], "")
     return (f"Investigate {f['name']} ({TYPE_NAMES.get(f['type'], f['type'])}) in account {account}, {region}. "
             f"From the account review of {day}: {f['title'].lower()}; {f['detail']}. "
             + (f"Alert route: {route}. " if route else "")
@@ -1518,19 +1542,27 @@ def decisions_panel(findings, report):
     baselined_html = "".join(f"<li><code>{esc(f['rule'])}</code> {esc(f['name'])}</li>" for f in baselined) or \
         '<li class="none">None: this report was made without a baseline, or nothing in it still applies.</li>'
     retired = "".join(f"<li><code>{esc(r)}</code></li>" for r in report["retired"]) or '<li class="none">None.</li>'
+    unverified = report.get("unverified_decisions", [])
+    unverified_html = "".join(f"<li><code>{esc(r)}</code></li>" for r in unverified) or '<li class="none">None.</li>'
+    loaded = json.dumps(report.get("decisions", [])).replace("</", "<\\/")
     return f"""<section class="panel" id="decisions" role="tabpanel" aria-labelledby="tab-decisions">
 <h2>Decisions</h2><p class="lead">A decision keeps a finding out of the next report until its date. When the date passes,
 the finding comes back with the owner's name, so nothing is accepted forever by accident.</p>
 <ol><li>In <a href="#findings">All findings</a>, open a finding and pick fix by, accept until or delete by, an owner and a
 date. It shows <b>Draft, not saved</b>: the page keeps nothing once closed.</li>
-<li>Copy the baseline. Each copied finding shows <b>Copied: save as baseline.json</b>; save the copied text under that
-name next to the snapshot.</li>
+<li>Copy the baseline. Each copied finding shows <b>Copied: save as baseline.json</b>. The copy holds the decisions
+this report was loaded with and your new ones, so save it over the old baseline.json next to the snapshot. A report
+scoped to a tag, workload or stack copies only the new ones: add them to the file's findings.</li>
 <li>Run the review again with <code>--baseline baseline.json</code>. Those findings leave All findings and are listed
 below as loaded from the baseline.</li></ol>
 <p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="status small"></span></p>
 <h3 style="margin-top:22px">Loaded from the baseline ({len(baselined)})</h3><ul>{baselined_html}</ul>
-<h3>Decisions that matched nothing ({len(report['retired'])})</h3><p class="small">The resource is fixed or gone; remove
-these from baseline.json.</p><ul>{retired}</ul></section>"""
+<h3>Decisions that matched nothing ({len(report['retired'])})</h3><p class="small">This caller could read the
+resource's service, and the finding is gone: the resource is fixed or deleted. Remove these from baseline.json.</p>
+<ul>{retired}</ul>
+<h3>Decisions this review could not check ({len(unverified)})</h3><p class="small">This caller could not read the
+resource's service (Can't see), so the finding may still be there. Keep these.</p><ul>{unverified_html}</ul>
+<script type="application/json" id="loaded-decisions">{loaded}</script></section>"""
 
 
 def scope_text(report):
@@ -1575,7 +1607,7 @@ def page(report):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Account review {esc(report['account'])} {esc(report['region'])}{esc(" " + report["scope"]["value"] if report.get("scope") else "")}</title><style>{CSS}</style></head>
-<body data-root="{esc(report['root'])}">
+<body data-root="{esc(report['root'])}" data-scoped="{'1' if report.get('scope') else '0'}">
 <header><div class="wrap">
 <h1>AWS account review</h1>
 <p class="where">Account {esc(report['account'])} · {esc(report['region'])} · read {esc(today)} as {esc(caller_kind(report['caller']))} ·

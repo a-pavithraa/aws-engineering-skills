@@ -111,6 +111,55 @@ class ProvenanceTest(unittest.TestCase):
         self.assertIn("checksum", result.stderr)
 
 
+class ProvenanceArtifactTest(unittest.TestCase):
+    """The apply reads build/lambda.zip from disk, so a clean apply runner must get the planned bytes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="prov-"))
+        self.plan = self.tmp / "tfplan"
+        self.plan.write_bytes(b"binary plan bytes")
+        self.meta = self.tmp / "plan-meta.json"
+        self.facts = ["--commit", "abc123", "--account", "111111111111", "--region", "us-east-1",
+                      "--root", "infra", "--environment", "dev", "--terraform-version", "1.14.4", "--backend", "local"]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def provenance(self, command):
+        return run("plan_provenance.py", command, str(self.plan), str(self.meta), *self.facts)
+
+    def test_the_planned_zip_verifies(self):
+        (self.tmp / "build").mkdir()
+        (self.tmp / "build" / "lambda.zip").write_bytes(b"zip")
+        self.assertEqual(0, self.provenance("write").returncode)
+
+        self.assertEqual({"build/lambda.zip": hashlib.sha256(b"zip").hexdigest()},
+                         json.loads(self.meta.read_text(encoding="utf-8"))["artifacts"])
+        self.assertEqual(0, self.provenance("verify").returncode)
+
+    def test_a_missing_or_changed_zip_is_refused(self):
+        zip_file = self.tmp / "build" / "lambda.zip"
+        zip_file.parent.mkdir()
+        zip_file.write_bytes(b"zip")
+        self.assertEqual(0, self.provenance("write").returncode)
+
+        zip_file.write_bytes(b"rebuilt")
+        changed = self.provenance("verify")
+        zip_file.unlink()
+        missing = self.provenance("verify")
+
+        self.assertEqual(1, changed.returncode)
+        self.assertIn("artifact build/lambda.zip: not the file that was planned", changed.stderr)
+        self.assertEqual(1, missing.returncode)
+        self.assertIn("artifact build/lambda.zip: missing", missing.stderr)
+
+    def test_a_root_without_a_package_verifies(self):
+        self.assertEqual(0, self.provenance("write").returncode)
+
+        self.assertEqual({}, json.loads(self.meta.read_text(encoding="utf-8"))["artifacts"])
+        self.assertEqual(0, self.provenance("verify").returncode)
+
+
 def load(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
@@ -185,6 +234,13 @@ class DeployWorkflowTest(unittest.TestCase):
         self.assertEqual(1, len(uploads))
         self.assertLessEqual(int(uploads[0]["with"]["retention-days"]), 1)
         self.assertNotIn("plan.json", str(uploads[0]["with"]["path"]))
+
+    def test_the_build_folder_travels_with_the_plan(self):
+        uploads = [s for s in self.plan["steps"] if "upload-artifact" in str(s.get("uses", ""))]
+        downloads = [s for s in self.apply["steps"] if "download-artifact" in str(s.get("uses", ""))]
+
+        self.assertIn("${{ env.TF_ROOT }}/build/", uploads[0]["with"]["path"].splitlines())
+        self.assertEqual("${{ env.TF_ROOT }}", downloads[0]["with"]["path"])
         self.assertIn("plan_summary.py", steps_text(self.plan))
 
 

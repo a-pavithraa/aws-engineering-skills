@@ -172,6 +172,17 @@ class RenderedProjectTest(Workdir):
         self.assertIn('bucket       = "acme-tf"', backend)
         self.assertIn("use_lockfile = true", backend)
 
+    def test_a_backend_left_for_the_user_fails_the_placeholder_check(self):
+        dest = self.render(answers={**VALID, "backend": "s3", "state_bucket": "SET-BEFORE-DEPLOY",
+                                    "state_key": "SET-BEFORE-DEPLOY"})
+
+        sys.path.insert(0, str(SKILL / "scripts"))
+        from check_new_project import placeholders
+
+        result = placeholders(dest)
+        self.assertEqual("FAIL", result.status)
+        self.assertEqual("infra/backend.tf:3, infra/backend.tf:4", result.detail)
+
     def test_readme_and_runbook_name_the_commands(self):
         dest = self.render()
         readme = (dest / "README.md").read_text(encoding="utf-8")
@@ -232,6 +243,17 @@ class RenderScriptTest(Workdir):
         self.assertEqual(3, result.returncode)
         self.assertIn("exists", result.stderr)
         self.assertEqual(before, tree_digest(dest))
+
+    def test_refuses_an_answer_the_template_has_no_question_for(self):
+        dest = self.tmp / "new"
+        answers = {**ECS_VALID, "secret_refs": {"DB_PASSWORD": {"secret_arn": "arn:x", "key": "password"}}}
+
+        result = run_render("ecs-web", str(dest), "--answers", self.answers_file(answers), "--today", "2026-11-08")
+
+        self.assertEqual(1, result.returncode)
+        self.assertIn("asks no question for secret_refs", result.stderr)
+        self.assertIn("infra/envs/<environment>.tfvars", result.stderr)
+        self.assertFalse(dest.exists())
 
     def test_refuses_profile_that_fails_the_gate(self):
         dest = self.tmp / "late"
@@ -325,6 +347,16 @@ class EcsWebTemplateTest(Workdir):
         self.assertIn(answer, result.stderr + result.stdout)
         self.assertFalse((dest / "infra").exists())
 
+    def test_a_reason_that_ends_a_sentence_is_not_doubled(self):
+        dest = self.tmp / "out"
+
+        self.assertEqual(0, copier_copy({**ECS_VALID, "public_reason": "the app checks a JWT on every call."},
+                                        dest, ECS_TEMPLATE).returncode)
+
+        readme = (dest / "README.md").read_text(encoding="utf-8")
+        self.assertIn("the app checks a JWT on every call.", readme)
+        self.assertNotIn("call..", readme)
+
     def test_valid_answers_render_with_app_tests_passing(self):
         dest = self.tmp / "out"
 
@@ -336,7 +368,7 @@ class EcsWebTemplateTest(Workdir):
         self.assertTrue((dest / "Dockerfile").is_file())
         self.assertIn('"expect_source_hash": true', (dest / ".verify" / "probes.json").read_text(encoding="utf-8"))
 
-    def test_secret_names_render_into_tfvars_and_the_probe(self):
+    def test_secret_names_render_into_tfvars_and_the_probe_reads_them_from_the_outputs(self):
         dest = self.tmp / "out"
 
         result = copier_copy({**ECS_VALID, "secret_names": "DB_PASSWORD,API_TOKEN"}, dest, ECS_TEMPLATE)
@@ -345,7 +377,8 @@ class EcsWebTemplateTest(Workdir):
         tfvars = (dest / "infra" / "envs" / "dev.tfvars").read_text(encoding="utf-8")
         self.assertIn('secret_names       = ["DB_PASSWORD", "API_TOKEN"]', tfvars)
         probe = json.loads((dest / ".verify" / "probes.json").read_text(encoding="utf-8"))["probes"][0]
-        self.assertEqual({"secrets_loaded": ["DB_PASSWORD", "API_TOKEN"]}, probe["expect_json"])
+        self.assertNotIn("expect_json", probe)
+        self.assertEqual({"secrets_loaded": "secret_names"}, probe["expect_json_from_outputs"])
 
     def test_lower_case_secret_name_is_rejected(self):
         self.assert_rejected({"secret_names": "db-password"}, "secret_names")
@@ -786,6 +819,30 @@ class NetworkTemplateTest(Workdir):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PythonCacheTest(Workdir):
+    """A test run leaves bytecode in template/; a later render must not ship it."""
+
+    def test_no_template_renders_a_python_cache(self):
+        for template, answers in [(TEMPLATE, VALID), (SQS_TEMPLATE, SQS_VALID), (ECS_TEMPLATE, ECS_VALID),
+                                  (SFN_TEMPLATE, SFN_VALID), (EC2_TEMPLATE, EC2_VALID), (NET_TEMPLATE, NET_VALID)]:
+            with self.subTest(template=template.name):
+                copy = self.tmp / f"{template.name}-template"
+                shutil.copytree(template, copy)
+                for folder in ("__pycache__", "infra/__pycache__"):
+                    (copy / "template" / folder).mkdir(parents=True, exist_ok=True)
+                    (copy / "template" / folder / "module.cpython-314.pyc").write_bytes(b"bytecode")
+                (copy / "template" / ".pytest_cache").mkdir()
+                (copy / "template" / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+                (copy / "template" / "infra" / "stray.pyc").write_bytes(b"bytecode")
+                dest = self.tmp / template.name
+
+                result = copier_copy(answers, dest, copy)
+
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual([], [path.relative_to(dest).as_posix() for path in dest.rglob("*")
+                                      if path.name in ("__pycache__", ".pytest_cache") or path.suffix in (".pyc", ".pyo")])
 
 
 class TerraformConventionsTest(unittest.TestCase):

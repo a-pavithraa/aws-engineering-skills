@@ -110,7 +110,7 @@ Owners come from tags (`owner`, `team`, `project`…), then CloudFormation stack
 
 ## Decisions and the baseline
 
-In the report, the owner picks a decision per finding (fix by / accept until / delete by), an owner and a date, then **Copy baseline**. Saved as `baseline.json`, it uses the `aws-iac-team-harness` format and code: each entry tolerates one finding (rule + account:region + ARN) until it expires; a new instance of a rule still shows; an expired entry brings its finding back with the owner's name. The next run with `--baseline` shows only what is new or expired. A person makes these decisions, not the agent.
+In the report, the owner picks a decision per finding (fix by / accept until / delete by), an owner and a date, then **Copy baseline**. Saved as `baseline.json`, it uses the `aws-iac-team-harness` format and code: each entry tolerates one finding (rule + account:region + ARN) until it expires; a new instance of a rule still shows; an expired entry brings its finding back with the owner's name. The copy holds the decisions the report was loaded with plus the new ones, so it replaces the old file; a scoped report copies only its new ones, to add to the file. The next run with `--baseline` shows only what is new or expired; the headline still counts deferred failures, since a decision accepts a risk without undoing it. A decision on a resource whose service this caller could not read is listed as not checked, never as fixed. A person makes these decisions, not the agent.
 
 ## Requests from the report
 

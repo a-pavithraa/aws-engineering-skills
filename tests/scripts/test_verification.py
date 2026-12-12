@@ -630,6 +630,37 @@ class EcsVerifyTest(VerifierCase):
         self.assertEqual("FAIL", self.status(report, "probe:hello"))
         self.assertIn("secrets_loaded", json.dumps(report))
 
+    def expect_secrets_from_output(self):
+        probes = self.project.root / ".verify" / "probes.json"
+        config = json.loads(probes.read_text(encoding="utf-8"))
+        config["probes"][0]["expect_json_from_outputs"] = {"secrets_loaded": "secret_names"}
+        probes.write_text(json.dumps(config), encoding="utf-8")
+
+    def test_secrets_from_another_project_are_expected_from_the_applied_outputs(self):
+        self.expect_secrets_from_output()
+        self.project.outputs["secret_names"] = ["JWT_SECRET", "DB_USER"]
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": ["JWT_SECRET", "DB_USER"]}))
+
+        self.assertEqual("PASS", self.status(report, "probe:hello"), report)
+
+    def test_a_secret_the_outputs_name_but_the_task_lacks_fails(self):
+        self.expect_secrets_from_output()
+        self.project.outputs["secret_names"] = ["JWT_SECRET", "DB_USER"]
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": ["JWT_SECRET"]}))
+
+        self.assertEqual("FAIL", self.status(report, "probe:hello"))
+        self.assertIn("output secret_names", json.dumps(report))
+
+    def test_infra_older_than_the_probe_fails_by_name(self):
+        self.expect_secrets_from_output()
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": []}))
+
+        self.assertEqual("FAIL", self.status(report, "probe:hello"))
+        self.assertIn("Terraform output secret_names is missing", json.dumps(report))
+
     def test_task_running_another_image_fails(self):
         _, report = self.run_ecs(task_digests=(DIGEST, "sha256:" + "b" * 64))
 

@@ -823,7 +823,8 @@ class Review:
                     delivered, failed = self.deliveries(topic)
                     if delivered:
                         return True, (f"alarm {via} → {topic} (subscribers cannot be read, but the topic "
-                                      f"delivered {delivered:,.0f} notification(s) in the window, from any alarm)")
+                                      f"delivered {delivered:,.0f} notification(s) in the window, from any alarm: "
+                                      "delivery for this failure is not verified)")
                     if failed:
                         why.append(f"alarm {via} notifies {topic}, whose {failed:,.0f} deliveries in the "
                                    "window all failed")
@@ -839,7 +840,8 @@ class Review:
                                    "all failed")
                         continue
                     seen = ("deliveries not read" if delivered is None else
-                            f"the topic delivered {delivered:,.0f} notification(s) in the window, from any alarm" if delivered else
+                            f"the topic delivered {delivered:,.0f} notification(s) in the window, from any alarm: "
+                            "delivery for this failure is not verified" if delivered else
                             "no delivery from the topic in the window: check the alarm fired")
                     return True, f"alarm {via} → {topic} ({plural(len(confirmed), 'confirmed subscriber')}; {seen})"
                 why.append(f"alarm {via} notifies {action.rsplit(':', 1)[-1]}, which has no confirmed subscriber")
@@ -915,8 +917,14 @@ class Review:
                 return False
             if self.stacks.get(res["arn"]):
                 return False
-            add("IDLE", res, why + ("" if stacks_readable else " (stack membership from tags only: CloudFormation not readable)"), repro,
-                monthly=monthly)
+            if not stacks_readable:
+                # A stack may still own it, and deleting a stack's resource breaks the stack: report the quiet, advise
+                # nothing, and let the resource's other checks run.
+                add("IDLE", res, why.removesuffix(", no stack") + "; whether a CloudFormation stack owns it is unknown "
+                    "(CloudFormation not readable), so it is not a deletion candidate", repro, status="UNVERIFIED",
+                    monthly=monthly)
+                return False
+            add("IDLE", res, why, repro, monthly=monthly)
             state[res["arn"]] = {"idle": True}
             return True
 
@@ -1332,6 +1340,18 @@ def iam_action(service, operation):
     if service.startswith("apigateway"):
         return "apigateway:GET"  # API Gateway authorises reads by HTTP verb, not by operation
     return f"{IAM_PREFIX.get(service, service)}:{''.join(part.title() for part in operation.split('_'))}"
+
+
+# The snapshot services that read a resource, by the service in its ARN, where the two names differ.
+ARN_SERVICES = {"apigateway": {"apigateway", "apigatewayv2"}, "execute-api": {"apigateway", "apigatewayv2"},
+                "states": {"stepfunctions"}, "elasticloadbalancing": {"elbv2"}}
+
+
+def readers(resource):
+    """The snapshot services whose denial hides a finding on this resource: its own, and CloudWatch for metrics."""
+    parts = resource.split(":")
+    service = parts[2] if len(parts) > 2 else ""
+    return ARN_SERVICES.get(service, {service}) | {"cloudwatch"}
 
 
 def coverage(snapshot):
@@ -1854,14 +1874,20 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
     if entries and baseline is None:
         raise ValueError("--baseline needs the aws-iac-team-harness skill installed beside this one")
     entries = baseline.validate(list(entries)) if baseline else []
-    if members is not None:  # a decision about something outside the scope is neither matched nor retired here
-        entries = [e for e in entries if e.get("resource") in members]
+    # A scoped page exports only its own changes, so it never carries other teams' decisions.
+    decisions = [] if members is not None else entries
+    # A decision about another account or region, or outside the scope, is neither matched nor retired here.
+    entries = [e for e in entries if e["root"] == root and (members is None or e.get("resource") in members)]
     checked = [f for f in findings if f["status"] == "FAIL"]
     results = [Result(rule, root, "FAIL", "", RULES[rule][4],
                       [{"id": f["rule"], "resource": f["arn"], "fix": f["fix"], "_key": i}
                        for i, f in enumerate(checked) if f["rule"] == rule])
                for rule in sorted({f["rule"] for f in checked})]
     applied, retired = baseline.apply(results, entries, snapshot.today) if baseline else (results, [])
+    # Matching nothing proves the finding is gone only where this caller could read the resource's service.
+    unreadable = {row["api"].split(":")[0] for row in coverage(snapshot)}
+    hidden = [r for r in retired if unreadable & readers(r.split(" ", 2)[2])]
+    retired = [r for r in retired if r not in hidden]
     kept = {}
     for result in applied:
         for item in result.findings:
@@ -1896,7 +1922,7 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
         # some are leftovers the account can delete (cf-templates-*, elasticbeanstalk-*): show their age
         "aws_managed": sorted(r["name"] + (f" (created {r['created']:%Y-%m-%d})" if r["created"] else "")
                               for r in review.resources.values() if review.managed(r)),
-        "retired": retired, "rules": {k: {"title": v[0], "why": v[1], "control": v[2], "harness": v[3]} for k, v in RULES.items()},
+        "retired": retired, "unverified_decisions": hidden, "decisions": decisions, "rules": {k: {"title": v[0], "why": v[1], "control": v[2], "harness": v[3]} for k, v in RULES.items()},
     }
 
 

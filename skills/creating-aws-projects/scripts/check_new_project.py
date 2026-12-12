@@ -8,8 +8,8 @@ that only make sense right after rendering:
   In a render.py --infra-only project only the rendered files are scanned: the app's are its own
 - runtime-profile: the runtime/architecture recorded in .copier-answers.yml still
   passes the profile gate (scripts/profiles.py)
-- placeholders: no tfvars value is still SET-BEFORE-DEPLOY, the marker SKILL.md has the agent
-  write for a value only the user can give
+- placeholders: no Terraform or tfvars file (backend.tf, a hand-written root) still holds
+  SET-BEFORE-DEPLOY, the marker SKILL.md has the agent write for a value only the user can give
 - harness-installed: the project holds the current harness files and AGENTS.md section,
   so the next agent that changes it runs the same checks
 
@@ -20,6 +20,7 @@ Exit codes as check.py: 0 all PASS, 1 any FAIL, 2 otherwise UNVERIFIED.
 """
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -33,7 +34,11 @@ sys.path.insert(0, str(SKILL / "scripts"))
 import apply_harness  # noqa: E402
 import check  # noqa: E402
 import profiles  # noqa: E402
-import render  # noqa: E402
+
+# By path, not `import render`: aws-account-review has a render.py too, and one process can import both.
+_render_spec = importlib.util.spec_from_file_location("creating_aws_projects_render", SKILL / "scripts" / "render.py")
+render = importlib.util.module_from_spec(_render_spec)
+_render_spec.loader.exec_module(render)
 
 # ${{ is a GitHub Actions expression in the harness workflows, not a Copier placeholder.
 TEMPLATE_SYNTAX = re.compile(r"(?<!\$)\{\{|\{%|\[\[")
@@ -74,7 +79,7 @@ def template_syntax(project: Path):
 
 def placeholders(project: Path):
     found = [f"{path.relative_to(project).as_posix()}:{n}"
-             for path in sorted((project / "infra").rglob("*.tfvars"))
+             for path in sorted(p for suffix in ("*.tf", "*.tfvars") for p in project.rglob(suffix))
              if not any(p in SKIP_DIRS for p in path.relative_to(project).parts)
              for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if PLACEHOLDER in line]
     if found:

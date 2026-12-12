@@ -131,6 +131,14 @@ def unverified(check_id, root, detail):
 VAR_FILE_DIRS = ("envs", "env", "environments")
 
 
+def environment_labels(root: Path, var_files):
+    """The environment each var file names: its stem (dev), or its path in the root when two share a stem, since the
+    label scopes baseline entries and env/dev.tfvars must not cover envs/dev.tfvars."""
+    stems = [f.stem for f in var_files]
+    return {f: f.stem if stems.count(f.stem) == 1 else f.resolve().relative_to(root.resolve()).as_posix()
+            for f in var_files}
+
+
 class Checker:
     def __init__(self, project: Path, harness_dir: Path, tools: dict, var_files=()):
         self.project = project
@@ -252,8 +260,9 @@ class Checker:
             return [unverified("checkov", name, f"no environment file ({searched}): values Checkov cannot resolve "
                                                 "would be guessed; add one, or name it with --var-file")]
         results = []
+        labels = environment_labels(root, var_files)
         for var_file in var_files:
-            check_id_root = f"{name} [{var_file.stem}]"
+            check_id_root = f"{name} [{labels[var_file]}]"
             # not --quiet: it drops skipped checks, and a skip without a reason must fail
             command = [checkov, "-d", str(root), "--framework", "terraform", "--skip-download",
                        "-o", "json", "--skip-path", ".terraform",

@@ -71,6 +71,7 @@ jobs:
           path: |
             ${{ env.TF_ROOT }}/tfplan
             ${{ env.TF_ROOT }}/plan-meta.json
+            ${{ env.TF_ROOT }}/build/
           retention-days: 1
           if-no-files-found: error
 

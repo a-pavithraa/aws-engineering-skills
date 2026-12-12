@@ -9,7 +9,8 @@ names, with this repository's skills in .claude/skills. User-scope settings are 
 project,local), so an installed older copy of these skills as a plugin cannot answer instead; plugin-prefixed skill
 names are reported but never count as ours. The session may only load skills and read files, for a few
 turns, so it is cheap and changes nothing. A run passes when it loaded the expected skill, or, for a prompt that
-expects none, when it loaded none of this repository's skills.
+expects none, when it loaded none of this repository's skills. A run that timed out, exited non-zero or left no
+result is an execution error: it fails, whatever it loaded, so a crash never counts as "loaded nothing".
 """
 
 import argparse
@@ -44,6 +45,25 @@ def skills_loaded(stream: str) -> list[str]:
     return loaded
 
 
+def execution_error(stream: str, returncode: int | None) -> str:
+    """Why the session did not finish (returncode None means it timed out), or "" when it did."""
+    if returncode is None:
+        return "timed out"
+    if returncode != 0:
+        return f"claude exited {returncode}"
+    for line in stream.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            # Running out of --max-turns is this runner's budget, not a failed session: loading happens first.
+            if event.get("is_error") and event.get("subtype") != "error_max_turns":
+                return f"session ended in an error ({event.get('subtype', 'unknown')})"
+            return ""
+    return "no result in the transcript"
+
+
 def run_one(case: dict, model: str, max_turns: int, routing: Path | None = None) -> dict:
     work = Path(tempfile.mkdtemp(prefix=f"trigger-{case['id']}-"))
     try:
@@ -60,12 +80,14 @@ def run_one(case: dict, model: str, max_turns: int, routing: Path | None = None)
         try:
             result = subprocess.run(command, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
                                     stdin=subprocess.DEVNULL)
-            stream = result.stdout
+            stream, returncode = result.stdout, result.returncode
         except subprocess.TimeoutExpired as timeout:
             stream = timeout.stdout.decode() if isinstance(timeout.stdout, bytes) else (timeout.stdout or "")
+            returncode = None
         loaded = skills_loaded(stream)
         ours = [name for name in loaded if name in OURS]
-        passed = case["expect"] in ours if case["expect"] else not ours
+        error = execution_error(stream, returncode)
+        passed = not error and (case["expect"] in ours if case["expect"] else not ours)
         cost = None
         for line in stream.splitlines():
             try:
@@ -75,7 +97,7 @@ def run_one(case: dict, model: str, max_turns: int, routing: Path | None = None)
             if event.get("type") == "result":
                 cost = event.get("total_cost_usd")
         return {"id": case["id"], "model": model, "expect": case["expect"], "loaded": loaded, "passed": passed,
-                "cost_usd": cost}
+                "error": error, "cost_usd": cost}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -93,6 +115,8 @@ def main():
     if args.only:
         wanted = set(args.only.split(","))
         cases = [case for case in cases if case["id"] in wanted]
+        if missing := wanted - {case["id"] for case in cases}:
+            sys.exit(f"no prompt with id {', '.join(sorted(missing))}")
     runs = [(case, model) for model in args.models.split(",") for case in cases]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(lambda run: run_one(*run, args.max_turns, args.routing), runs))
@@ -100,10 +124,12 @@ def main():
 
     for model in args.models.split(","):
         mine = [r for r in results if r["model"] == model]
-        print(f"\n{model}: {sum(r['passed'] for r in mine)}/{len(mine)} passed")
+        errors = sum(bool(r["error"]) for r in mine)
+        print(f"\n{model}: {sum(r['passed'] for r in mine)}/{len(mine)} passed, {errors} execution error(s)")
         for r in mine:
-            mark = "ok  " if r["passed"] else "MISS"
-            print(f"  {mark} {r['id']:10} expected {r['expect'] or '(none)':30} loaded {', '.join(r['loaded']) or '-'}")
+            mark = "ERR " if r["error"] else "ok  " if r["passed"] else "MISS"
+            print(f"  {mark} {r['id']:10} expected {r['expect'] or '(none)':30} loaded {', '.join(r['loaded']) or '-'}"
+                  + (f"  ({r['error']})" if r["error"] else ""))
     cost = sum(r["cost_usd"] or 0 for r in results)
     print(f"\nTotal cost: ${cost:.2f}")
     sys.exit(0 if all(r["passed"] for r in results) else 1)

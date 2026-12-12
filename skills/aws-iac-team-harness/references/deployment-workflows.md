@@ -10,8 +10,8 @@
 | Stage | Trigger | Credentials | What it does |
 | --- | --- | --- | --- |
 | `harness-checks` | every pull request, push to `main` | none (`contents: read`) | `python harness/check.py .` |
-| `terraform-deploy`, plan | push to `main` only; the jobs also check `github.ref == 'refs/heads/main'` | `AWS_PLAN_ROLE_ARN` through OIDC | `init -lockfile=readonly`, `plan -out=tfplan`, the sanitized summary in the job summary, the Checkov plan scan, `plan_provenance.py write`, then upload `tfplan` and `plan-meta.json` with 1-day retention |
-| `terraform-deploy`, apply | after the plan, when the environment's reviewer approves | `AWS_APPLY_ROLE_ARN` through OIDC | download, `plan_provenance.py verify` (commit, account, region, root, environment, Terraform version, backend, SHA-256), `apply tfplan` |
+| `terraform-deploy`, plan | push to `main` only; the jobs also check `github.ref == 'refs/heads/main'` | `AWS_PLAN_ROLE_ARN` through OIDC | `init -lockfile=readonly`, `plan -out=tfplan`, the sanitized summary in the job summary, the Checkov plan scan, `plan_provenance.py write`, then upload `tfplan`, `plan-meta.json` and the root's `build/` (the Lambda ZIP the apply reads) with 1-day retention |
+| `terraform-deploy`, apply | after the plan, when the environment's reviewer approves | `AWS_APPLY_ROLE_ARN` through OIDC | download, `plan_provenance.py verify` (commit, account, region, root, environment, Terraform version, backend, SHA-256 of the plan and of each `build/` file), `apply tfplan` |
 
 - `concurrency: terraform-state-<env>` with `cancel-in-progress: false` runs one deployment per state at a time. A newer pending run replaces an older pending one. It never cancels an apply in progress.
 - State locking stays on. If the state changed after the plan, Terraform refuses the saved plan as stale. Push again, or re-run, to plan and approve again.

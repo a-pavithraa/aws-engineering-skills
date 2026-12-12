@@ -6,7 +6,10 @@ Usage (people, not agents, run this):
     python baseline.py prune <project>
 
 A baseline entry tolerates one finding: the same check ID on the same resource (or file,
-for TFLint) in the same root. It never disables a rule. A new instance of a recorded rule,
+for TFLint) in the same root and environment (`infra [dev]`), so a dev entry never hides the
+same finding in prod. Entries that name a root without its environment, as releases before
+2026-12-12 wrote them, no longer match a per-environment finding: record them again. It never
+disables a rule. A new instance of a recorded rule,
 or a finding that replaces a fixed one, still fails. Entries expire; an expired entry stops
 tolerating its finding. `prune` drops entries whose finding is gone.
 
@@ -32,7 +35,7 @@ def base_root(root: str) -> str:
 
 
 def identity(check_id, root, resource):
-    return f"{check_id} {base_root(root)} {resource}"
+    return f"{check_id} {root} {resource}"
 
 
 def finding_identity(finding, root):
@@ -125,7 +128,7 @@ def record(project: Path, owner, reason, expires):
         if result.id not in ("checkov", "tflint"):
             continue
         for finding in result.findings:
-            entry = {"id": finding["id"], "root": base_root(result.root),
+            entry = {"id": finding["id"], "root": result.root,
                      "resource": finding.get("resource") or finding.get("file", ""),
                      "owner": owner, "reason": reason, "expires": expires}
             if entry_identity(entry) not in entries:

@@ -389,6 +389,13 @@ class Verifier:
             for key, value in probe.get("expect_json", {}).items():
                 if body.get(key) != value:
                     problems.append(f"response {key} is {json.dumps(body.get(key))}, expected {json.dumps(value)}")
+            # The expected value is what was applied (a tfvars edit after rendering), not what was rendered.
+            for key, output in probe.get("expect_json_from_outputs", {}).items():
+                if output not in self.outputs:
+                    problems.append(f"Terraform output {output} is missing: apply the current infra")
+                elif body.get(key) != self.outputs[output]:
+                    problems.append(f"response {key} is {json.dumps(body.get(key))}, "
+                                    f"expected {json.dumps(self.outputs[output])} (output {output})")
             local = source_hash(self.project / "app")
             if check_source and probe.get("expect_source_hash") and body.get("source_sha256") != local:
                 problems.append(f"response source_sha256 {body.get('source_sha256')} is not app/ ({local})")

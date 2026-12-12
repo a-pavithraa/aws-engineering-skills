@@ -191,14 +191,34 @@ variable "secret_names" {
   }
 }
 
+variable "secret_refs" {
+  description = "Secrets another project owns, such as the RDS-managed master user secret: environment variable name -> the secret's full ARN and JSON key. ECS reads the key when it starts a task, so after a rotation only new tasks get the new value."
+  type = map(object({
+    secret_arn = string
+    key        = string
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([for name, ref in var.secret_refs : can(regex("^[A-Z_][A-Z0-9_]*$", name)) && ref.key != ""
+    && can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+", ref.secret_arn))])
+    error_message = "secret_refs: upper-case environment variable names, each with a secret's full ARN and a JSON key, such as DB_PASSWORD = { secret_arn = \"arn:aws:secretsmanager:us-east-1:111111111111:secret:rds!db-...\", key = \"password\" }."
+  }
+
+  validation {
+    condition     = length(setintersection(keys(var.secret_refs), concat(var.secret_names, ["SECRET_NAMES"]))) == 0
+    error_message = "secret_refs: a name is also in secret_names, or is SECRET_NAMES, which the template sets."
+  }
+}
+
 variable "app_environment" {
   description = "Plain settings for the app, as environment variables. Anyone with ecs:DescribeTaskDefinition can read them, so they must not hold secrets: put those in secret_names."
   type        = map(string)
   default     = {}
 
   validation {
-    condition     = length(setintersection(keys(var.app_environment), var.secret_names)) == 0
-    error_message = "app_environment: a name in secret_names comes from Secrets Manager; do not also set it here."
+    condition     = length(setintersection(keys(var.app_environment), concat(var.secret_names, keys(var.secret_refs)))) == 0
+    error_message = "app_environment: a name in secret_names or secret_refs comes from Secrets Manager; do not also set it here."
   }
 
   validation {
