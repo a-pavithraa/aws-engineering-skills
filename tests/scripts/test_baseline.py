@@ -10,6 +10,9 @@ import unittest
 from datetime import date
 from pathlib import Path
 
+from terraform_cache import share_plugin_cache
+
+share_plugin_cache()
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "skills" / "aws-iac-team-harness" / "scripts"
 FIXTURES = REPO / "tests" / "fixtures" / "checks"
@@ -29,8 +32,8 @@ def failing(*findings, root="infra [dev]"):
     return check.CheckResult("checkov", root, "FAIL", f"{len(findings)} failed", "", list(findings))
 
 
-def entry(check_id, resource, expires="2027-05-01"):
-    return {"id": check_id, "root": "infra", "resource": resource, "owner": "team-a",
+def entry(check_id, resource, expires="2027-05-01", root="infra [dev]"):
+    return {"id": check_id, "root": root, "resource": resource, "owner": "team-a",
             "reason": "legacy, tracked in ISSUE-1", "expires": expires}
 
 
@@ -57,7 +60,7 @@ class ApplyBaselineTest(unittest.TestCase):
                                            [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old")], TODAY)
 
         self.assertEqual("FAIL", result.status)
-        self.assertEqual(["CKV_AWS_66 infra aws_cloudwatch_log_group.old"], retired)
+        self.assertEqual(["CKV_AWS_66 infra [dev] aws_cloudwatch_log_group.old"], retired)
 
     def test_same_rule_on_another_resource_is_not_covered(self):
         [result], _ = baseline.apply([failing(finding("CKV_AWS_50", "aws_lambda_function.a"))],
@@ -71,7 +74,7 @@ class ApplyBaselineTest(unittest.TestCase):
         [result], retired = baseline.apply([passing], [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old")], TODAY)
 
         self.assertEqual("PASS", result.status)
-        self.assertEqual(["CKV_AWS_66 infra aws_cloudwatch_log_group.old"], retired)
+        self.assertEqual(["CKV_AWS_66 infra [dev] aws_cloudwatch_log_group.old"], retired)
 
     def test_expired_entry_no_longer_tolerates(self):
         [result], _ = baseline.apply([failing(finding("CKV_AWS_66", "aws_cloudwatch_log_group.old"))],
@@ -89,12 +92,47 @@ class ApplyBaselineTest(unittest.TestCase):
                 with self.assertRaises(baseline.BaselineError):
                     baseline.validate([bad])
 
+    def test_a_dev_entry_does_not_hide_the_same_finding_in_prod(self):
+        old = finding("CKV_AWS_66", "aws_cloudwatch_log_group.old")
+
+        dev, prod = baseline.apply([failing(old), failing(old, root="infra [prod]")],
+                                   [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old")], TODAY)[0]
+
+        self.assertEqual("PASS", dev.status)
+        self.assertEqual("FAIL", prod.status)
+
+    def test_an_entry_without_an_environment_no_longer_matches(self):
+        [result], _ = baseline.apply([failing(finding("CKV_AWS_66", "aws_cloudwatch_log_group.old"))],
+                                     [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old", root="infra")], TODAY)
+
+        self.assertEqual("FAIL", result.status)
+
+    def test_an_unverified_environment_keeps_its_entries(self):
+        unverified = check.CheckResult("checkov", "infra [prod]", "UNVERIFIED", "checkov could not run")
+        passing = check.CheckResult("checkov", "infra [dev]", "PASS", "40 passed")
+
+        _, retired = baseline.apply([passing, unverified],
+                                    [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old", root="infra [prod]")], TODAY)
+
+        self.assertEqual([], retired)
+
     def test_unverified_results_are_untouched(self):
         unverified = check.CheckResult("checkov", "infra", "UNVERIFIED", "checkov not found")
 
         [result], _ = baseline.apply([unverified], [entry("CKV_AWS_66", "x")], TODAY)
 
         self.assertEqual("UNVERIFIED", result.status)
+
+
+class EnvironmentLabelTest(unittest.TestCase):
+    def test_two_files_with_one_name_get_their_paths(self):
+        root = Path(tempfile.mkdtemp(prefix="labels-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        files = [root / "env" / "dev.tfvars", root / "envs" / "dev.tfvars", root / "envs" / "prod.tfvars"]
+
+        labels = check.environment_labels(root, files)
+
+        self.assertEqual(["env/dev.tfvars", "envs/dev.tfvars", "prod"], [labels[f] for f in files])
 
 
 class IntegrationTest(unittest.TestCase):

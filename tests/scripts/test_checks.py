@@ -15,6 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from terraform_cache import share_plugin_cache
+
+share_plugin_cache()
 REPO = Path(__file__).resolve().parents[2]
 HARNESS = REPO / "skills" / "aws-iac-team-harness"
 CHECK = HARNESS / "scripts" / "check.py"
@@ -44,6 +47,9 @@ TEMPLATE_ANSWERS = {
                 "plain_http_reason": "sandbox without a domain name", "network_name": "shared-dev"},
     "network": {"project_name": "check-net", "aws_region": "us-east-1", "environment": "dev", "log_retention_days": 14},
 }
+
+
+NEW_OBSERVABILITY_CHECKS = {f"HARNESS_AWS_{n}" for n in range(7, 13)}
 
 
 def findings(report, check_id):
@@ -246,6 +252,17 @@ class TemplateChecksTest(Workdir):
         self.assertEqual(["aws_sqs_queue.dead_letter"], [f["resource"] for f in findings(report, "HARNESS_AWS_4")],
                          result.stdout[-3000:])
 
+    def test_workflow_without_its_alarms_fails_at_the_api_and_the_state_machine(self):
+        project = self.render("apigw-step-functions")
+        self.edit(project / "infra" / "observability.tf", r'resource "aws_cloudwatch_metric_alarm".*\Z', "")
+        self.edit(project / "infra" / "outputs.tf", r'value\s+= \[aws_cloudwatch_metric_alarm[^\]]*\]', "value       = []")
+
+        result, report = run(CHECK, str(project), "--json")
+
+        self.assertEqual(1, result.returncode, result.stdout[-3000:])
+        self.assertEqual(["aws_api_gateway_rest_api.orders"], [f["resource"] for f in findings(report, "HARNESS_AWS_7")])
+        self.assertEqual(["aws_sfn_state_machine.orders"], [f["resource"] for f in findings(report, "HARNESS_AWS_8")])
+
 
 class FixtureTest(Workdir):
     def test_function_without_managed_log_group_fails(self):
@@ -277,11 +294,12 @@ class FixtureTest(Workdir):
         self.assertEqual(1, result.returncode)
         self.assertEqual(["aws_sqs_queue.dead_letter"], [f["resource"] for f in findings(report, "HARNESS_AWS_4")])
 
-    def test_dead_letter_alarm_in_another_file_passes_and_other_queues_need_none(self):
+    def test_dead_letter_alarm_in_another_file_passes_and_other_queues_fail_only_the_backlog_check(self):
         result, report = run(CHECK, str(self.fixture("queue-cross-file")), "--json")
 
         self.assertNotIn("HARNESS_AWS_4", finding_ids(report))
-        self.assertEqual(["PASS"], statuses(report, "checkov"), report)
+        self.assertEqual(["aws_sqs_queue.events", "aws_sqs_queue.orders"],
+                         sorted(f["resource"] for f in findings(report, "HARNESS_AWS_10")), result.stdout[-3000:])
 
     def test_ecs_service_with_only_a_target_group_alarm_fails(self):
         result, report = run(CHECK, str(self.fixture("ecs-service-without-alarm")), "--json")
@@ -294,6 +312,81 @@ class FixtureTest(Workdir):
 
         self.assertNotIn("HARNESS_AWS_5", finding_ids(report))
         self.assertEqual(["PASS"], statuses(report, "checkov"), report)
+
+    def test_alarms_in_another_file_cover_apis_state_machines_load_balancers_queues_and_rules(self):
+        result, report = run(CHECK, str(self.fixture("observed-resources")), "--json")
+
+        self.assertEqual(set(), NEW_OBSERVABILITY_CHECKS & finding_ids(report), result.stdout[-3000:])
+
+    def test_resources_without_alarms_or_container_logs_fail_at_the_resource(self):
+        project = self.fixture("observed-resources")
+        (project / "alarms.tf").unlink()
+        self.edit(project / "resources.tf", r'\n      logConfiguration = \{.*?\n      \}', "")
+
+        result, report = run(CHECK, str(project), "--json")
+
+        self.assertEqual(1, result.returncode)
+        self.assertEqual({
+            "HARNESS_AWS_7": ["aws_api_gateway_rest_api.orders", "aws_apigatewayv2_api.http"],
+            "HARNESS_AWS_8": ["aws_sfn_state_machine.flow"],
+            "HARNESS_AWS_9": ["aws_lb.web"],
+            "HARNESS_AWS_10": ["aws_sqs_queue.jobs"],
+            "HARNESS_AWS_11": ["aws_cloudwatch_event_rule.nightly"],
+            "HARNESS_AWS_12": ["aws_ecs_task_definition.app"],
+        }, {check_id: sorted(f["resource"] for f in findings(report, check_id)) for check_id in sorted(NEW_OBSERVABILITY_CHECKS)},
+            result.stdout[-3000:])
+
+    def test_one_container_without_a_log_driver_fails_the_task_definition(self):
+        project = self.fixture("observed-resources")
+        self.edit(project / "resources.tf", r'(name\s+= "sidecar".*?)\n      logConfiguration = \{.*?\n      \}', r"\1")
+
+        result, report = run(CHECK, str(project), "--json")
+
+        self.assertEqual(["aws_ecs_task_definition.app"], [f["resource"] for f in findings(report, "HARNESS_AWS_12")],
+                         result.stdout[-3000:])
+
+    def test_database_password_from_terraform_fails_and_a_managed_or_write_only_one_passes(self):
+        result, report = run(CHECK, str(self.fixture("db-password-in-state")), "--json")
+
+        self.assertEqual(["aws_db_instance.generated", "aws_rds_cluster.from_variable"],
+                         sorted(f["resource"] for f in findings(report, "HARNESS_AWS_13")), result.stdout[-3000:])
+
+    def test_skip_without_a_reason_fails_and_one_with_a_reason_passes(self):
+        project = self.fixture("lambda-cross-file")
+        (project / "queues.tf").write_text(
+            'resource "aws_sqs_queue" "bare" {\n  #checkov:skip=CKV_AWS_27\n  name = "bare"\n}\n\n'
+            'resource "aws_sqs_queue" "explained" {\n  #checkov:skip=CKV_AWS_27: public test data, TICKET-1\n'
+            '  name = "explained"\n}\n', encoding="utf-8")
+
+        result, report = run(CHECK, str(project), "--json")
+
+        self.assertEqual({"aws_sqs_queue.bare"}, {f["resource"] for f in findings(report, "CKV_AWS_27")}, result.stdout[-3000:])
+        self.assertIn("without a reason", findings(report, "CKV_AWS_27")[0]["name"])
+
+    def test_alarm_topic_without_a_subscription_resource_fails(self):
+        project = self.fixture("alarm-topic-subscriber")
+        self.edit(project / "main.tf", r'resource "aws_sns_topic_subscription".*?\n}\n', "")
+
+        result, report = run(CHECK, str(project), "--json")
+
+        self.assertEqual(["aws_sns_topic.alarms"] * 2, [f["resource"] for f in findings(report, "HARNESS_AWS_6")])
+
+    def test_subscription_left_out_by_one_environment_is_flagged_in_its_plan_only(self):
+        # Source scans keep a count = 0 subscription in every environment; only the plan drops it.
+        project = FIXTURES / "alarm-topic-subscriber"
+        failed = {}
+        for environment in ("dev", "prod"):
+            completed = subprocess.run(
+                [check.resolve_tool("checkov", None), "-f", str(project / "plans" / f"{environment}.json"), "--framework", "terraform_plan",
+                 "--external-checks-dir", str(HARNESS / "assets" / "project" / "harness" / "checkov"),
+                 "--repo-root-for-plan-enrichment", str(project), "--check", "HARNESS_AWS_6",
+                 "--skip-download", "--quiet", "--output", "json", "--soft-fail-on", "HARNESS_AWS_6"],
+                capture_output=True, text=True)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            report = json.loads(completed.stdout)
+            failed[environment] = [c["resource"] for c in report["results"]["failed_checks"]] if report else []
+
+        self.assertEqual({"dev": ["aws_sns_topic.alarms"], "prod": []}, failed)
 
     def test_unresolved_variables_are_unverified(self):
         project = self.fixture("lambda-cross-file")

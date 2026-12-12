@@ -5,6 +5,10 @@ Usage:
     python profiles.py check <profile-id> [--today YYYY-MM-DD]
     python profiles.py resolve <pattern> <runtime> <architecture> <packaging> [--today YYYY-MM-DD]
 
+Runtime "app" means the image is the app's own (render.py --infra-only): any profile of the
+pattern, architecture and packaging matches, and the runtime lifecycle checks are skipped,
+because they describe the template's app, not the infrastructure.
+
 Prints JSON. Exit codes: 0 PASS, 1 FAIL, 2 UNVERIFIED.
 """
 
@@ -26,6 +30,7 @@ REQUIRED_FIELDS = [
     "architecture", "packaging", "regions", "tools", "evidence",
 ]
 EXIT_CODES = {"PASS": 0, "FAIL": 1, "UNVERIFIED": 2}
+APP_RUNTIME = "app"
 
 
 @dataclass
@@ -52,15 +57,19 @@ def _combine(profile_id, failures, unverified):
     return Result("PASS", [], profile_id)
 
 
-def check_profile(profile: dict, today: date) -> Result:
+def check_profile(profile: dict, today: date, *, app_runtime: bool = False) -> Result:
     profile_id = profile.get("id")
     missing = [name for name in REQUIRED_FIELDS if not _lookup(profile, name)[0]]
     if missing:
         return Result("FAIL", [f"incomplete profile: missing {name}" for name in missing], profile_id)
 
     failures, unverified = [], []
-    runtime = profile["runtime"]
+    if profile["status"] == "supported" and not profile["evidence"].get("sandbox"):
+        failures.append("status is supported but evidence.sandbox is empty")
+    if app_runtime:
+        return _combine(profile_id, failures, unverified)
 
+    runtime = profile["runtime"]
     if runtime["preview"]:
         failures.append(f"{runtime['identifier']} is a preview runtime; previews are not default candidates")
 
@@ -88,9 +97,6 @@ def check_profile(profile: dict, today: date) -> Result:
             f"lifecycle source last checked {runtime['checked']}; recheck {runtime['source']}"
         )
 
-    if profile["status"] == "supported" and not profile["evidence"].get("sandbox"):
-        failures.append("status is supported but evidence.sandbox is empty")
-
     return _combine(profile_id, failures, unverified)
 
 
@@ -100,17 +106,19 @@ def load_profiles(profiles_dir: Path):
 
 
 def resolve(profiles_dir, pattern, runtime, architecture, packaging, today: date, *, region) -> Result:
+    if runtime == APP_RUNTIME and packaging != "container":
+        return Result("FAIL", [f"only a container runs the app's own image; {pattern} packages a {packaging}"])
     for profile in load_profiles(profiles_dir):
         if (
             profile.get("pattern") == pattern
-            and _lookup(profile, "runtime.identifier")[1] == runtime
+            and runtime in (APP_RUNTIME, _lookup(profile, "runtime.identifier")[1])
             and profile.get("architecture") == architecture
             and profile.get("packaging") == packaging
         ):
             if region not in profile.get("regions", []):
                 return Result("UNVERIFIED", [f"{profile['id']} is tested in {', '.join(profile.get('regions', []))}, "
                                              f"not {region}"], profile["id"])
-            return check_profile(profile, today)
+            return check_profile(profile, today, app_runtime=runtime == APP_RUNTIME)
     return Result(
         "UNVERIFIED",
         [f"no profile for {pattern} {runtime} {architecture} {packaging}; this combination is untested"],

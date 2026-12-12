@@ -87,6 +87,28 @@ variable "memory" {
   }
 }
 
+variable "container_port" {
+  description = "Port the container listens on. The load balancer sends traffic and health checks to it."
+  type        = number
+  default     = 8080
+
+  validation {
+    condition     = var.container_port >= 1024 && var.container_port <= 65535 && floor(var.container_port) == var.container_port
+    error_message = "container_port: a whole number from 1024 to 65535."
+  }
+}
+
+variable "health_check_path" {
+  description = "Path the load balancer checks. A task that does not answer it with 200 is replaced."
+  type        = string
+  default     = "/health"
+
+  validation {
+    condition     = can(regex("^/[A-Za-z0-9/_.-]*$", var.health_check_path))
+    error_message = "health_check_path: an absolute path such as /health or /actuator/health/readiness, without a query string."
+  }
+}
+
 variable "min_tasks" {
   description = "Fewest tasks the service runs. Two by default: every rollout runs old and new tasks together, so the code meets two copies anyway."
   type        = number
@@ -169,14 +191,34 @@ variable "secret_names" {
   }
 }
 
+variable "secret_refs" {
+  description = "Secrets another project owns, such as the RDS-managed master user secret: environment variable name -> the secret's full ARN and JSON key. ECS reads the key when it starts a task, so after a rotation only new tasks get the new value."
+  type = map(object({
+    secret_arn = string
+    key        = string
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([for name, ref in var.secret_refs : can(regex("^[A-Z_][A-Z0-9_]*$", name)) && ref.key != ""
+    && can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+", ref.secret_arn))])
+    error_message = "secret_refs: upper-case environment variable names, each with a secret's full ARN and a JSON key, such as DB_PASSWORD = { secret_arn = \"arn:aws:secretsmanager:us-east-1:111111111111:secret:rds!db-...\", key = \"password\" }."
+  }
+
+  validation {
+    condition     = length(setintersection(keys(var.secret_refs), concat(var.secret_names, ["SECRET_NAMES"]))) == 0
+    error_message = "secret_refs: a name is also in secret_names, or is SECRET_NAMES, which the template sets."
+  }
+}
+
 variable "app_environment" {
   description = "Plain settings for the app, as environment variables. Anyone with ecs:DescribeTaskDefinition can read them, so they must not hold secrets: put those in secret_names."
   type        = map(string)
   default     = {}
 
   validation {
-    condition     = length(setintersection(keys(var.app_environment), var.secret_names)) == 0
-    error_message = "app_environment: a name in secret_names comes from Secrets Manager; do not also set it here."
+    condition     = length(setintersection(keys(var.app_environment), concat(var.secret_names, keys(var.secret_refs)))) == 0
+    error_message = "app_environment: a name in secret_names or secret_refs comes from Secrets Manager; do not also set it here."
   }
 
   validation {
@@ -193,5 +235,27 @@ variable "secret_recovery_days" {
   validation {
     condition     = var.secret_recovery_days >= 7 && var.secret_recovery_days <= 30
     error_message = "secret_recovery_days: 7 to 30."
+  }
+}
+
+variable "log_destination_arn" {
+  type        = string
+  default     = ""
+  description = "Where to copy this project's logs for Kibana, Grafana, Splunk or another tool: a CloudWatch Logs destination (usually in a central account), a Firehose stream, a Kinesis stream or a Lambda function. Empty when the platform team already ships every log group (an account-level subscription filter or log centralization)."
+
+  validation {
+    condition     = var.log_destination_arn == "" || can(regex("^arn:aws[a-z-]*:(logs|firehose|kinesis|lambda):", var.log_destination_arn))
+    error_message = "log_destination_arn: empty, or the ARN of a CloudWatch Logs destination, a Firehose stream, a Kinesis stream or a Lambda function."
+  }
+}
+
+variable "log_destination_role_arn" {
+  type        = string
+  default     = ""
+  description = "Role CloudWatch Logs assumes to put records on a Firehose or Kinesis log_destination_arn. A Logs destination and a Lambda function take none: their own policies allow CloudWatch Logs."
+
+  validation {
+    condition     = can(regex("^arn:aws[a-z-]*:(firehose|kinesis):", var.log_destination_arn)) == (var.log_destination_role_arn != "")
+    error_message = "log_destination_role_arn: required for a Firehose or Kinesis log_destination_arn, and only for those."
   }
 }

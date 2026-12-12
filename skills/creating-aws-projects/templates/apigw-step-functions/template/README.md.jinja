@@ -1,6 +1,6 @@
 # {{ project_name }}
 
-REST API → synchronous Express workflow (Step Functions), generated from the `apigw-step-functions` template. `POST /orders` starts the workflow with `StartSyncExecution` and waits for it to finish. {% if auth_mode == 'iam' %}Callers sign requests with SigV4 (IAM).{% else %}The API is public: {{ public_reason }}.{% endif %}
+REST API → synchronous Express workflow (Step Functions), generated from the `apigw-step-functions` template. `POST /orders` starts the workflow with `StartSyncExecution` and waits for it to finish. {% if auth_mode == 'iam' %}Callers sign requests with SigV4 (IAM).{% else %}The API is public: {{ public_reason.rstrip('.') }}.{% endif %}
 
 ## How it works
 
@@ -62,6 +62,12 @@ terraform -chdir=infra apply tfplan
 ## Verify
 
 A deploy is not working until the verifier says so. It checks the account and region, and that the deployed definition equals `workflow/definition.asl.json`. It then sends the requests in `.verify/probes.json`: one order must succeed with 200, one must be rejected with 422, and one must time out with 504.{% if auth_mode == 'iam' %} Unsigned requests must get 403.{% endif %} The timeout probe trips the `api-5xx` and `executions-timed-out` alarms on purpose. `UNVERIFIED` is not a pass.
+
+`verify_deployment.py prove-alarms` sets each alarm to ALARM and back and fails when its notification cannot be published. Everyone subscribed to the alarm topic gets two messages per alarm, so run it in a sandbox or warn them.
+
+## Logs in Kibana, Grafana or Splunk
+
+The logs stay in CloudWatch Logs. To copy them to another tool, set `log_destination_arn` in `infra/envs/<env>.tfvars` (a CloudWatch Logs destination, Firehose stream, Kinesis stream or Lambda function; a stream also needs `log_destination_role_arn`). Leave it empty when the platform team already ships every log group from the account. The creating-aws-projects skill's `references/patterns.md` lists the path to each tool.
 
 ## Remove
 

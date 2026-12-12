@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 MARKETPLACE = "aws-serverless-skill"
 REPOSITORY = "a-pavithraa/aws-serverless-skill"
 MARKER = ".installed-by-aws-serverless-skill"
+REVISION = ".revision"
 
 
 def manifest():
@@ -62,8 +63,9 @@ def install_for_claude(source):
             sys.exit(f"ERROR: could not add the marketplace:\n{added.stdout}{added.stderr}")
         lines.append(f"added    marketplace {MARKETPLACE}")
     else:
-        run(claude, "plugin", "marketplace", "update", MARKETPLACE)
-        lines.append(f"updated  marketplace {MARKETPLACE}")
+        updated = run(claude, "plugin", "marketplace", "update", MARKETPLACE)
+        lines.append(f"updated  marketplace {MARKETPLACE}" if updated.returncode == 0 else
+                     f"FAILED   marketplace update {MARKETPLACE}: {(updated.stdout + updated.stderr).strip()}")
     lines.append(turn_on_auto_update())
     for plugin in manifest()["plugins"]:
         result = run(claude, "plugin", "install", f"{plugin['name']}@{MARKETPLACE}")
@@ -73,9 +75,22 @@ def install_for_claude(source):
     return lines
 
 
+def source_revision(folder: Path) -> str:
+    head = run("git", "-C", str(HERE), "rev-parse", "HEAD") if shutil.which("git") else None
+    if head is None or head.returncode != 0:
+        return "unknown"
+    dirty = run("git", "-C", str(HERE), "status", "--porcelain", "--", str(folder)).stdout.strip()
+    return head.stdout.strip() + ("+uncommitted" if dirty else "")
+
+
 def install_for_codex():
     target = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "skills"
     lines = []
+    listed_names = {Path(listed).name for plugin in manifest()["plugins"] for listed in plugin["skills"]}
+    for unlisted in sorted(target.glob(f"*/{MARKER}")):
+        if unlisted.parent.name not in listed_names:
+            shutil.rmtree(unlisted.parent)
+            lines.append(f"removed  {unlisted.parent.name}: no longer in this repository")
     for plugin in manifest()["plugins"]:
         for listed in plugin["skills"]:
             folder = (HERE / listed).resolve()
@@ -87,6 +102,8 @@ def install_for_codex():
                 shutil.rmtree(destination)
             shutil.copytree(folder, destination, ignore=shutil.ignore_patterns("__pycache__", ".git"))
             (destination / MARKER).write_text(f"{plugin['name']}\n", encoding="utf-8")
+            # A copy is not a git checkout, so render.py reads the revision from here.
+            (destination / REVISION).write_text(source_revision(folder) + "\n", encoding="utf-8")
             lines.append(f"copied   {folder.name}")
     return lines
 
@@ -98,8 +115,11 @@ def main():
                         help="Where Claude Code gets the marketplace: a GitHub owner/repo or a local clone")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
-    for line in install_for_codex() if args.codex else install_for_claude(args.source):
+    lines = install_for_codex() if args.codex else install_for_claude(args.source)
+    for line in lines:
         print(line)
+    if any(line.startswith("FAILED") for line in lines):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

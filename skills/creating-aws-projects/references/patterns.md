@@ -3,7 +3,7 @@
 | Pattern | Status | Use when | Not when |
 | --- | --- | --- | --- |
 | `apigw-lambda` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | Request/response HTTP API, short handlers (< 29 s), spiky or low traffic | Long-lived connections, a full web framework already in the codebase (evaluate Lambda Web Functions or ECS) |
-| `ecs-web` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | Container HTTP service, steady traffic, no authentication at the load balancer; ECS Express Mode owns the load balancer | Event-driven handlers; a WAF, load balancer access logs, own listener rules or a non-canary rollout (Express Mode allows none) |
+| `ecs-web` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | Container HTTP service, steady traffic, no authentication at the load balancer; ECS Express Mode owns the load balancer | Event-driven handlers; a non-canary rollout (Express Mode allows none); a WAF, load balancer access logs or own listener rules (they would sit on a load balancer Express Mode shares across the VPC and Terraform cannot reference: provider 6.75 exposes no ARN, hashicorp/terraform-provider-aws#49359) |
 | `sqs-lambda-worker` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | Asynchronous work items that can be retried: partial batch responses, a dead-letter queue on the source queue, idempotency by message `id` | Strict ordering (needs a FIFO queue, not in this template); work longer than 15 minutes |
 | `apigw-step-functions` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | Multi-step workflow behind an API that answers within 25 s: synchronous Express workflow, execution status mapped to 200, 422, 504 or 500 | A single call (use `apigw-lambda`); work longer than 25 s or that needs exactly-once steps (needs an asynchronous Standard workflow, not in this template) |
 | `network` | template exists; profile `candidate` until sandbox evidence is recorded in the profile | A VPC for `ecs-web` and `alb-ec2`, in its own Terraform root and state; publishes subnet IDs to SSM | An organization whose platform team already provides networks (pass their `subnet_ids`) |
@@ -76,6 +76,13 @@ Prerequisite: the account's API Gateway CloudWatch role (`aws apigateway get-acc
 | `network_name` | a `network` project's `<project>-<environment>` | none | Required unless `subnet_ids` is given; the default VPC is not used |
 | `subnet_ids` | comma-separated subnet IDs in two or more zones | empty | Only when there is no `network` project |
 | `secret_names` | comma-separated upper-case names, such as `DB_PASSWORD,API_TOKEN` | empty | One Secrets Manager secret, one JSON key per name, injected through the task's `secret` block; the value is set with the AWS CLI, never in Terraform |
+| `container_port` | 1024-65535 | `8080` | Another port only with `--infra-only`: the template's app listens on 8080 |
+| `health_check_path` | absolute path, no query string | `/health` | Another path only with `--infra-only`. It must answer 200 with a JSON object; the probe calls it |
+| `infra_only` | set by `render.py --infra-only` | `false` | Refused in the answers file |
+
+### ecs-web in an existing app (`--infra-only`)
+
+`render.py ecs-web <repo> --infra-only` writes `infra/` (with its own `.gitignore` for state and plans), `infra/README.md`, `docs/runbook.md`, `.verify/probes.json` and `.copier-answers.yml`, and nothing else. It refuses when any of them exists. The app keeps its own image build, which must produce `linux/arm64`. The probe calls `health_check_path` once; it cannot check the source hash or which task answered, as the template's `/hello` does. The verifier's probe and logs checks need the app to echo `x-correlation-id` and log it as `correlation_id` in a JSON line. It is the only pattern with this mode: the Lambda and EC2 patterns build their artifact from the template's app. The runtime is recorded as `app`, and the profile gate checks only what the infrastructure depends on: the pattern, `arm64` and a tested region. The runtime lifecycle in the profile describes the template's app, so it is skipped. A JVM, Node or Go image is accepted alike; its start-up time and memory are proved by the first deploy, not by the gate. Infra-only renders are unit-tested; none has been deployed yet.
 
 `GET /hello` in `ecs-web` and `alb-ec2` returns `instance` (the ECS task ID or EC2 instance ID), and the probe in `.verify/probes.json` sends it 10 times and needs two instances to answer and agree. This is unit-tested only; no sandbox run has shown it yet.
 
@@ -91,3 +98,14 @@ The first deploy has two steps: the plan without `image_digest` creates the repo
 | `max_receive_count` | 1-10 | `3` | Deliveries before SQS moves a message to the dead-letter queue |
 | `batch_size` | 1-10 | `10` | Larger batches need a batching window; not in this template |
 | `max_concurrency` | 2-1000 | `2` | The event source's maximum concurrency; it also protects downstream systems |
+
+## Observability, and logs in Kibana, Grafana or Splunk
+
+CloudWatch stays the system of record: the harness, `verify_deployment.py` and `aws-account-review` read it. Do not switch a Lambda function's log destination to S3 or Firehose: the logs leave CloudWatch Logs, so `HARNESS_AWS_1` and the verifier's log check lose them.
+
+Shipping logs out is usually the platform team's job, once per account (an account-level subscription filter or CloudWatch Logs centralization); a project then needs nothing. Without that, set `log_destination_arn` in `infra/envs/<env>.tfvars`, plus `log_destination_role_arn` for a Firehose or Kinesis stream in the same account: `infra/log_shipping.tf` subscribes every log group the project owns.
+
+- A log group takes at most two subscription filters; an account takes one account-level filter per Region.
+- Firehose cannot deliver CloudWatch Logs to an OpenSearch destination: use the CloudWatch Logs OpenSearch subscription, or Kinesis Data Streams to OpenSearch Ingestion.
+- Turn on Firehose's CloudWatch Logs decompression instead of writing a Lambda to unzip records.
+- Promtail is end of life: send to Grafana Loki through Alloy or Firehose.

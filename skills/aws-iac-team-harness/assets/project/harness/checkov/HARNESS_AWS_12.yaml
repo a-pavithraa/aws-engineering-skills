@@ -1,0 +1,16 @@
+metadata:
+  id: "HARNESS_AWS_12"
+  name: "Task definition with a container that has no log driver: its output is lost, and there is nothing to read when the task fails. Add logConfiguration (awslogs to a Terraform-managed aws_cloudwatch_log_group with retention_in_days, or FireLens) to every container"
+  category: "LOGGING"
+definition:
+  and:
+    - cond_type: "filter"
+      attribute: "resource_type"
+      value:
+        - "aws_ecs_task_definition"
+      operator: "within"
+    - cond_type: "attribute"
+      resource_types:
+        - "aws_ecs_task_definition"
+      attribute: "container_definitions[?(!@.logConfiguration)]"
+      operator: "jsonpath_not_exists"

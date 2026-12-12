@@ -2,8 +2,8 @@ locals {
   name           = "${var.project_name}-${var.environment}"
   service_name   = "${local.name}-web"
   deploy_service = var.image_digest != ""
-  container_port = 8080
-  environment    = merge(var.app_environment, length(var.secret_names) > 0 ? { SECRET_NAMES = join(",", var.secret_names) } : {})
+  secret_names   = concat(var.secret_names, keys(var.secret_refs))
+  environment    = merge(var.app_environment, length(local.secret_names) > 0 ? { SECRET_NAMES = join(",", local.secret_names) } : {})
   subnet_ids     = length(var.subnet_ids) > 0 ? var.subnet_ids : split(",", nonsensitive(data.aws_ssm_parameter.public_subnets[0].value))
 }
 
@@ -117,6 +117,14 @@ data "aws_iam_policy_document" "execution" {
       resources = [statement.value.arn]
     }
   }
+  # A secret under a customer managed key also needs kms:Decrypt on that key, which this template does not grant.
+  dynamic "statement" {
+    for_each = length(var.secret_refs) > 0 ? [distinct([for ref in values(var.secret_refs) : ref.secret_arn])] : []
+    content {
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = statement.value
+    }
+  }
   statement {
     actions   = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer"]
     resources = [aws_ecr_repository.app.arn]
@@ -177,12 +185,12 @@ resource "aws_ecs_express_gateway_service" "web" {
   cpu                     = tostring(var.cpu)
   memory                  = tostring(var.memory)
   cpu_architecture        = "ARM64"
-  health_check_path       = "/health"
+  health_check_path       = var.health_check_path
   wait_for_steady_state   = true
 
   primary_container {
     image          = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
-    container_port = local.container_port
+    container_port = var.container_port
 
     dynamic "environment" {
       for_each = local.environment
@@ -199,6 +207,13 @@ resource "aws_ecs_express_gateway_service" "web" {
       content {
         name       = secret.value
         value_from = "${aws_secretsmanager_secret.app[0].arn}:${secret.value}::"
+      }
+    }
+    dynamic "secret" {
+      for_each = var.secret_refs
+      content {
+        name       = secret.key
+        value_from = "${secret.value.secret_arn}:${secret.value.key}::"
       }
     }
 

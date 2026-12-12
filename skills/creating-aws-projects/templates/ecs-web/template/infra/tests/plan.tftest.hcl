@@ -182,6 +182,46 @@ run "rejects_a_tag_instead_of_a_digest" {
   expect_failures = [var.image_digest]
 }
 
+run "an_existing_app_sets_its_port_and_health_path" {
+  command = plan
+
+  variables {
+    image_digest      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    container_port    = 8081
+    health_check_path = "/actuator/health/readiness"
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.web[0].primary_container[0].container_port == 8081
+    error_message = "The service must send traffic to the port the app listens on."
+  }
+
+  assert {
+    condition     = aws_ecs_express_gateway_service.web[0].health_check_path == "/actuator/health/readiness"
+    error_message = "The load balancer must check the app's own health path."
+  }
+}
+
+run "rejects_a_health_path_with_a_query_string" {
+  command = plan
+
+  variables {
+    health_check_path = "/health?full=true"
+  }
+
+  expect_failures = [var.health_check_path]
+}
+
+run "rejects_a_privileged_port" {
+  command = plan
+
+  variables {
+    container_port = 80
+  }
+
+  expect_failures = [var.container_port]
+}
+
 run "rejects_memory_fargate_does_not_accept" {
   command = plan
 
@@ -347,6 +387,68 @@ run "secrets_come_from_secrets_manager" {
   }
 }
 
+run "a_database_secret_is_read_from_the_project_that_owns_it" {
+  command = plan
+
+  variables {
+    image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    secret_names = ["JWT_SECRET"]
+    secret_refs = {
+      DB_PASSWORD = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "password" }
+      DB_USER     = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "username" }
+    }
+  }
+
+  assert {
+    condition = (
+      [for s in aws_ecs_express_gateway_service.web[0].primary_container[0].secret : "${s.name}=${s.value_from}"]
+      == ["JWT_SECRET=arn:aws:secretsmanager:us-east-1:123456789012:secret:plan-test-dev/app-AbCdEf:JWT_SECRET::",
+        "DB_PASSWORD=arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf:password::",
+      "DB_USER=arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf:username::"]
+    )
+    error_message = "A secret_refs name must be injected from its own secret's JSON key, so no one copies a rotated password by hand."
+  }
+
+  assert {
+    condition = (
+      sort(flatten([for st in data.aws_iam_policy_document.execution.statement : st.resources if contains(st.actions, "secretsmanager:GetSecretValue")]))
+      == sort(["arn:aws:secretsmanager:us-east-1:123456789012:secret:plan-test-dev/app-AbCdEf", "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf"])
+    )
+    error_message = "The execution role may read the project's secret and each referenced secret once, nothing else."
+  }
+
+  assert {
+    condition     = contains([for e in aws_ecs_express_gateway_service.web[0].primary_container[0].environment : "${e.name}=${e.value}"], "SECRET_NAMES=JWT_SECRET,DB_PASSWORD,DB_USER")
+    error_message = "SECRET_NAMES lists every injected secret."
+  }
+
+  assert {
+    condition     = output.secret_names == tolist(["JWT_SECRET", "DB_PASSWORD", "DB_USER"])
+    error_message = "The secret_names output is what the verifier expects the app to list, external secrets included."
+  }
+}
+
+run "rejects_a_secret_ref_without_a_full_arn" {
+  command = plan
+
+  variables {
+    secret_refs = { DB_PASSWORD = { secret_arn = "rds!db-1234", key = "password" } }
+  }
+
+  expect_failures = [var.secret_refs]
+}
+
+run "rejects_a_secret_ref_also_in_secret_names" {
+  command = plan
+
+  variables {
+    secret_names = ["DB_PASSWORD"]
+    secret_refs  = { DB_PASSWORD = { secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:rds!db-1234-AbCdEf", key = "password" } }
+  }
+
+  expect_failures = [var.secret_refs]
+}
+
 run "rejects_a_secret_looking_plain_setting" {
   command = plan
 
@@ -376,4 +478,50 @@ run "rejects_a_secret_name_that_is_not_an_environment_variable_name" {
   }
 
   expect_failures = [var.secret_names]
+}
+
+run "logs_are_not_shipped_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 0
+    error_message = "No subscription filter without log_destination_arn."
+  }
+}
+
+run "every_log_group_is_shipped_to_the_destination" {
+  command = plan
+
+  variables {
+    log_destination_arn      = "arn:aws:firehose:us-east-1:123456789012:deliverystream/logs"
+    log_destination_role_arn = "arn:aws:iam::123456789012:role/logs-to-firehose"
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 1 && alltrue([for f in aws_cloudwatch_log_subscription_filter.ship : f.filter_pattern == "" && f.role_arn == "arn:aws:iam::123456789012:role/logs-to-firehose"])
+    error_message = "Every log group this project owns is shipped whole, through the given role."
+  }
+}
+
+run "stream_destination_without_a_role_is_rejected" {
+  command = plan
+
+  variables {
+    log_destination_arn = "arn:aws:firehose:us-east-1:123456789012:deliverystream/logs"
+  }
+
+  expect_failures = [var.log_destination_role_arn]
+}
+
+run "logs_destination_in_a_central_account_takes_no_role" {
+  command = plan
+
+  variables {
+    log_destination_arn = "arn:aws:logs:us-east-1:210987654321:destination:org-logs"
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_log_subscription_filter.ship) == 1
+    error_message = "A CloudWatch Logs destination needs no role in this account."
+  }
 }

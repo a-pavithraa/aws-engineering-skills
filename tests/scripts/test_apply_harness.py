@@ -6,6 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from terraform_cache import share_plugin_cache
+
+share_plugin_cache()
 REPO = Path(__file__).resolve().parents[2]
 HARNESS = REPO / "skills" / "aws-iac-team-harness"
 APPLY = HARNESS / "scripts" / "apply_harness.py"
@@ -18,7 +21,11 @@ OWNED = ["harness/check.py", "harness/baseline.py", "harness/plan_summary.py", "
          "harness/verify_deployment.py", "harness/.tflint.hcl",
          "harness/checkov/HARNESS_AWS_1.yaml", "harness/checkov/HARNESS_AWS_2.yaml",
          "harness/checkov/HARNESS_AWS_3.yaml", "harness/checkov/HARNESS_AWS_4.yaml",
-         "harness/checkov/HARNESS_AWS_5.yaml"]
+         "harness/checkov/HARNESS_AWS_5.yaml", "harness/checkov/HARNESS_AWS_6.yaml",
+         "harness/checkov/HARNESS_AWS_7.yaml", "harness/checkov/HARNESS_AWS_8.yaml",
+         "harness/checkov/HARNESS_AWS_9.yaml", "harness/checkov/HARNESS_AWS_10.yaml",
+         "harness/checkov/HARNESS_AWS_11.yaml", "harness/checkov/HARNESS_AWS_12.yaml",
+         "harness/checkov/HARNESS_AWS_13.yaml"]
 
 
 def snapshot(root: Path):
@@ -100,8 +107,61 @@ class ApplyHarnessTest(unittest.TestCase):
 
         agents = (self.project / "AGENTS.md").read_text(encoding="utf-8")
         self.assertTrue(agents.startswith("# Team notes\n\nUse feature branches.\n"))
-        self.assertEqual(1, agents.count("<!-- harness:begin -->"))
+        self.assertEqual(1, agents.count("<!-- aws-iac-harness:begin -->"))
         self.assertIn("python harness/check.py .", agents)
+
+    def test_another_tools_harness_section_is_left_alone(self):
+        spring = "<!-- harness:begin -->\nRun ./mvnw verify before you finish.\n<!-- harness:end -->\n"
+        agents = self.project / "AGENTS.md"
+        agents.write_text(agents.read_text(encoding="utf-8") + "\n" + spring, encoding="utf-8")
+
+        result, report = self.apply()
+
+        self.assertEqual(0, result.returncode)
+        self.assertEqual("added", self.actions(report)["AGENTS.md#harness"])
+        text = agents.read_text(encoding="utf-8")
+        self.assertIn(spring, text)
+        self.assertEqual(1, text.count("<!-- aws-iac-harness:begin -->"))
+        self.assertEqual("PASS", harness_installed(self.project).status)
+
+    def legacy_install(self, section: str):
+        import hashlib
+        self.apply()
+        agents = self.project / "AGENTS.md"
+        text = agents.read_text(encoding="utf-8")
+        start, end = text.index("<!-- aws-iac-harness:begin -->"), text.index("<!-- aws-iac-harness:end -->")
+        agents.write_text(text[:start] + "<!-- harness:begin -->\n" + section + "<!-- harness:end -->"
+                          + text[end + len("<!-- aws-iac-harness:end -->"):], encoding="utf-8")
+        lock_path = self.project / "harness" / "lock.json"
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock["files"]["AGENTS.md#harness"] = hashlib.sha256(section.encode()).hexdigest()
+        lock_path.write_text(json.dumps(lock), encoding="utf-8")
+        return agents
+
+    def test_own_section_under_the_old_markers_moves_to_the_new_ones(self):
+        current = (HARNESS / "assets" / "project" / "AGENTS.section.md").read_text(encoding="utf-8")
+        for section in (current, "Run python harness/check.py . (older release)\n"):
+            with self.subTest(section=section[:20]):
+                agents = self.legacy_install(section)
+
+                result, report = self.apply()
+
+                self.assertEqual(0, result.returncode)
+                self.assertEqual("updated", self.actions(report)["AGENTS.md#harness"])
+                text = agents.read_text(encoding="utf-8")
+                self.assertNotIn("<!-- harness:begin -->", text)
+                self.assertEqual(1, text.count("<!-- aws-iac-harness:begin -->"))
+                self.assertTrue(text.startswith("# Team notes\n\nUse feature branches.\n"))
+
+    def test_edited_section_under_the_old_markers_is_kept_and_reported(self):
+        agents = self.legacy_install("Run python harness/check.py . (older release)\n")
+        agents.write_text(agents.read_text(encoding="utf-8").replace("(older release)", "--fast"), encoding="utf-8")
+
+        result, report = self.apply()
+
+        self.assertEqual(1, result.returncode)
+        self.assertEqual("conflict", self.actions(report)["AGENTS.md#harness"])
+        self.assertIn("--fast", agents.read_text(encoding="utf-8"))
 
     def test_repeat_install_changes_nothing(self):
         self.apply()
@@ -161,8 +221,13 @@ class ApplyHarnessTest(unittest.TestCase):
 
         self.assertEqual(0, result.returncode)
         self.assertEqual("updated", self.actions(report)["harness/.tflint.hcl"])
-        self.assertEqual((HARNESS / "assets" / "project" / "harness" / ".tflint.hcl").read_bytes(),
-                         (self.project / "harness" / ".tflint.hcl").read_bytes())
+        # A Windows checkout holds the asset with CRLF; the installer always writes LF.
+        installed = (self.project / "harness" / ".tflint.hcl").read_bytes()
+        self.assertEqual((HARNESS / "assets" / "project" / "harness" / ".tflint.hcl").read_bytes().replace(b"\r\n", b"\n"),
+                         installed)
+        self.assertNotIn(b"\r\n", installed)
+        _, again = self.apply()
+        self.assertEqual("up to date", self.actions(again)["harness/.tflint.hcl"])
 
     def test_dry_run_writes_nothing(self):
         before = snapshot(self.project)

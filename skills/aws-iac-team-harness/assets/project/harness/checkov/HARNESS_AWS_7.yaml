@@ -1,0 +1,19 @@
+metadata:
+  id: "HARNESS_AWS_7"
+  name: "API without an alarm: server errors reach callers before anyone on the team. Add aws_cloudwatch_metric_alarm on 5XXError with dimensions ApiName = aws_api_gateway_rest_api.name (REST), or on 5xx with ApiId = aws_apigatewayv2_api.id (HTTP)"
+  category: "LOGGING"
+definition:
+  and:
+    - cond_type: "filter"
+      attribute: "resource_type"
+      value:
+        - "aws_api_gateway_rest_api"
+        - "aws_apigatewayv2_api"
+      operator: "within"
+    - cond_type: "connection"
+      resource_types:
+        - "aws_api_gateway_rest_api"
+        - "aws_apigatewayv2_api"
+      connected_resource_types:
+        - "aws_cloudwatch_metric_alarm"
+      operator: "exists"

@@ -1,0 +1,3 @@
+# Fixture: only the database password check is under test.
+framework:
+  - terraform

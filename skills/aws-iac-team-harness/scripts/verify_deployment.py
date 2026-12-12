@@ -9,6 +9,8 @@ Usage:
     python verify_deployment.py watch-rollout <project> --expect-account ID --expect-region REGION
            [--profile NAME] [--root infra] [--json] [--timeout 1800] [--start-wait 300] [--interval 5]
     python verify_deployment.py source-hash <project>
+    python verify_deployment.py prove-alarms <project> --expect-account ID --expect-region REGION
+           [--profile NAME] [--root infra] [--json] [--wait 120]
 
 `verify` order: target (account and region from STS and Terraform outputs must equal the
 expected values, or nothing else runs) -> artifact (the deployed CodeSha256 equals the local
@@ -53,6 +55,12 @@ Results are PASS, FAIL or UNVERIFIED per check. Missing data is UNVERIFIED, neve
 Traces are sampled, alarms lag and a confirmed subscriber is not a delivered message, so
 trace, alarms and alerting are reported but do not decide the exit code.
 
+`prove-alarms` sets each alarm in the alarm_names output to ALARM, waits for its alarm history to
+record each ALARM action (an SNS publish that fails on a key policy, for one, is recorded as
+"Failed to execute action"), then sets it back to OK. Every subscriber is notified twice, so run
+it in a sandbox or tell the people on the topic first. An alarm already in ALARM is left alone
+(UNVERIFIED): a real incident is not overwritten.
+
 `residue` lists resources still tagged Project/Environment after a destroy.
 
 `source-hash` prints the SHA-256 of app/ without tests and bytecode. The image build passes
@@ -76,7 +84,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 REQUIRED = ("target", "artifact", "health", "probe", "auth-rejection", "logs", "dead-letter", "instances", "agree",
-            "rollout", "rollout-probes", "rollout-result")
+            "rollout", "rollout-probes", "rollout-result", "alarm-action")
 # A probe may repeat (repeat), within max_seconds; both are bounded so a probe cannot run away.
 MAX_REPEAT, DEFAULT_REPEAT_SECONDS, MAX_REPEAT_SECONDS = 50, 30, 120
 # watch-rollout: Auto Scaling instance refresh states, from the InstanceRefresh API reference.
@@ -381,6 +389,13 @@ class Verifier:
             for key, value in probe.get("expect_json", {}).items():
                 if body.get(key) != value:
                     problems.append(f"response {key} is {json.dumps(body.get(key))}, expected {json.dumps(value)}")
+            # The expected value is what was applied (a tfvars edit after rendering), not what was rendered.
+            for key, output in probe.get("expect_json_from_outputs", {}).items():
+                if output not in self.outputs:
+                    problems.append(f"Terraform output {output} is missing: apply the current infra")
+                elif body.get(key) != self.outputs[output]:
+                    problems.append(f"response {key} is {json.dumps(body.get(key))}, "
+                                    f"expected {json.dumps(self.outputs[output])} (output {output})")
             local = source_hash(self.project / "app")
             if check_source and probe.get("expect_source_hash") and body.get("source_sha256") != local:
                 problems.append(f"response source_sha256 {body.get('source_sha256')} is not app/ ({local})")
@@ -602,10 +617,16 @@ class Verifier:
         expected = [n for n in in_alarm if any(n.endswith(f"-{suffix}") for suffix in self.expected_alarms)]
         firing = [n for n in in_alarm if n not in expected]
         missing = sorted(set(names) - set(states))
+        unevaluated = sorted(n for n, s in states.items() if s == "INSUFFICIENT_DATA")
         if firing:
             self.add("alarms", "FAIL", f"in ALARM: {', '.join(firing)}", required=False, states=states)
         elif missing:
             self.add("alarms", "UNVERIFIED", f"not found: {', '.join(missing)}", required=False)
+        elif unevaluated:
+            self.add("alarms", "UNVERIFIED",
+                     f"INSUFFICIENT_DATA (not yet evaluated, or no data with treat_missing_data=missing): "
+                     f"{', '.join(unevaluated)}",
+                     required=False, states=states)
         else:
             detail = ", ".join(f"{n}={s}" for n, s in sorted(states.items()))
             if expected:
@@ -625,6 +646,64 @@ class Verifier:
         else:
             self.add("alerting", "UNVERIFIED", "no confirmed subscriber on the alarm topic: alarms notify no one",
                      required=False)
+
+    def prove_alarms(self, wait):
+        if not self.check_target():
+            return self.report()
+        names = self.outputs.get("alarm_names") or []
+        if not names:
+            self.add("alarm-action", "UNVERIFIED", "no alarm_names output")
+            return self.report()
+        cloudwatch = self.clients.client("cloudwatch")
+        alarms = {a["AlarmName"]: a for a in cloudwatch.describe_alarms(AlarmNames=names)["MetricAlarms"]}
+        for name in names:
+            check_id, alarm = f"alarm-action:{name}", alarms.get(name)
+            if alarm is None:
+                self.add(check_id, "UNVERIFIED", "alarm not found")
+                continue
+            actions = alarm.get("AlarmActions") or []
+            if not actions or not alarm.get("ActionsEnabled", True):
+                self.add(check_id, "UNVERIFIED", "no enabled ALARM action: a composite alarm or an EventBridge rule may "
+                                                 "route it; aws-account-review follows those")
+                continue
+            if alarm["StateValue"] == "ALARM":
+                self.add(check_id, "UNVERIFIED", "already in ALARM: left alone")
+                continue
+            cloudwatch.set_alarm_state(AlarmName=name, StateValue="ALARM",
+                                       StateReason="verify_deployment prove-alarms: testing this alarm's actions")
+            try:
+                # AWS's own time of this transition, so an earlier run's record is never read as this one's.
+                since = cloudwatch.describe_alarms(AlarmNames=[name])["MetricAlarms"][0]["StateUpdatedTimestamp"]
+                outcome = self.action_outcome(cloudwatch, name, actions, since, wait)
+            finally:
+                cloudwatch.set_alarm_state(AlarmName=name, StateValue="OK",
+                                           StateReason="verify_deployment prove-alarms: test over; the next "
+                                                       "evaluation sets the real state")
+            failed = {arn: s for arn, s in outcome.items() if s and not s.startswith("Successfully")}
+            missing = [arn for arn in actions if not outcome.get(arn)]
+            if failed:
+                self.add(check_id, "FAIL", "; ".join(failed.values()), history=failed)
+            elif missing:
+                self.add(check_id, "UNVERIFIED", f"no action recorded within {wait:g}s for {', '.join(missing)}")
+            else:
+                self.add(check_id, "PASS", f"ALARM action ran: {', '.join(actions)}")
+        self.check_alerting()
+        return self.report()
+
+    def action_outcome(self, cloudwatch, name, actions, since, wait):
+        """The newest Action history summary (and error) per action ARN since `since`, polled until all are there."""
+        deadline, outcome = self.clock() + wait, {}
+        while True:
+            items = cloudwatch.describe_alarm_history(AlarmName=name, HistoryItemType="Action", StartDate=since,
+                                                      ScanBy="TimestampAscending")["AlarmHistoryItems"]
+            for item in items:
+                data = json.loads(item.get("HistoryData") or "{}")
+                arn = data.get("notificationResource") or item["HistorySummary"].rsplit(" ", 1)[-1]
+                if arn in actions:
+                    outcome[arn] = f"{item['HistorySummary']}: {data['error']}" if data.get("error") else item["HistorySummary"]
+            if all(outcome.get(arn) for arn in actions) or self.clock() >= deadline:
+                return outcome
+            self.sleep(self.waits.interval)
 
     def rollout_state(self):
         """(state, marker, detail): state is in_progress, complete or failed; marker names the rollout.
@@ -954,12 +1033,16 @@ def main(argv=None):
     w.add_argument("--timeout", type=float, default=1800, help="seconds to wait for the rollout to end (max 3600)")
     w.add_argument("--start-wait", type=float, default=300, help="seconds to wait for a rollout to start")
     w.add_argument("--interval", type=float, default=5, help="seconds between probe rounds (min 1)")
+    a = sub.add_parser("prove-alarms", help="set each alarm to ALARM and back; notifies every subscriber")
+    a.add_argument("project", type=Path)
+    a.add_argument("--root", default="infra")
+    a.add_argument("--wait", type=float, default=120, help="seconds to wait for each alarm's action (max 600)")
     h = sub.add_parser("source-hash")
     h.add_argument("project", type=Path)
     r = sub.add_parser("residue")
     r.add_argument("--project-tag", required=True)
     r.add_argument("--environment", required=True)
-    for p in (v, w, r):
+    for p in (v, w, r, a):
         p.add_argument("--profile")
         p.add_argument("--expect-account", required=True)
         p.add_argument("--expect-region", required=True)
@@ -987,6 +1070,12 @@ def main(argv=None):
                   "checks": [asdict(Result("target", "UNVERIFIED", error))]}
         print_report(report, args.json)
         return 2
+    if args.command == "prove-alarms":
+        verifier = Verifier(project, args.root, outputs, session, signed_http(session, args.expect_region),
+                            Target(args.expect_account, args.expect_region))
+        report = verifier.prove_alarms(wait=min(args.wait, 600))
+        print_report(report, args.json)
+        return report["exit_code"]
     if args.command == "watch-rollout":
         verifier = Verifier(project, args.root, outputs, session, signed_http(session, args.expect_region),
                             Target(args.expect_account, args.expect_region), Waits(interval=max(args.interval, 1)))

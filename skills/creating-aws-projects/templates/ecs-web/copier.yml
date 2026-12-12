@@ -1,5 +1,7 @@
 _subdirectory: template
 _templates_suffix: .jinja
+# With _subdirectory, Copier drops its default excludes: test runs leave these in template/.
+_exclude: ["__pycache__", "*.py[co]", ".pytest_cache"]
 
 project_name:
   type: str
@@ -15,16 +17,23 @@ environment:
   default: dev
   validator: "{% if not (environment | regex_search('^[a-z][a-z0-9]{1,15}$')) %}invalid environment{% endif %}"
 
+infra_only:
+  type: bool
+  default: false
+  help: Render infra/, the runbook and the probe only, for an app that already exists (render.py --infra-only sets it)
+
 public_reason:
   type: str
   default: ""
-  help: Why anyone who reaches the load balancer may call the service; it has no authentication
+  help: Why anyone who reaches the load balancer may call the service. The load balancer authenticates no one; name the app's own authentication if it has one
   validator: "{% if (public_reason | trim | length) < 10 %}public_reason: the service has no authentication; give a reason of at least 10 characters{% endif %}"
 
 runtime:
   type: str
-  choices: [python3.13]
+  choices: [python3.13, app]
   default: python3.13
+  help: python3.13 is the template's app; app is an existing app's own image (infra_only)
+  validator: "{% if (runtime == 'app') != infra_only %}runtime: app goes with infra_only, and infra_only with app: the template's app is python3.13{% endif %}"
 
 architecture:
   type: str
@@ -58,6 +67,18 @@ max_tasks:
   type: int
   default: 4
   validator: "{% if max_tasks < min_tasks or max_tasks > 20 %}max_tasks: between min_tasks and 20{% endif %}"
+
+container_port:
+  type: int
+  default: 8080
+  help: Port the container listens on. The template's app listens on 8080; change it only with infra_only
+  validator: "{% if container_port < 1024 or container_port > 65535 %}container_port: 1024 to 65535{% elif not infra_only and container_port != 8080 %}container_port: the template's app listens on 8080; another port needs infra_only{% endif %}"
+
+health_check_path:
+  type: str
+  default: /health
+  help: Path the load balancer checks, answered with 200 and a JSON object. The template's app serves /health; change it only with infra_only
+  validator: "{% if not (health_check_path | regex_search('^/[A-Za-z0-9/_.-]*$')) %}health_check_path: an absolute path without a query string{% elif not infra_only and health_check_path != '/health' %}health_check_path: the template's app serves /health; another path needs infra_only{% endif %}"
 
 network_name:
   type: str

@@ -44,7 +44,7 @@ A person (not the agent) records today's findings:
 python harness/baseline.py record . --owner TEAM --reason "pre-harness, TICKET-1" --expires 2027-05-01
 ```
 
-Each entry tolerates one finding (check ID + root + resource). A new instance of the same rule still fails, as does a new finding that replaces a fixed one. Rules are never disabled. Expired entries stop tolerating. `baseline.py prune` removes entries whose finding is gone. Review `harness/baseline.json` changes like code.
+Each entry tolerates one finding (check ID + root and environment, such as `infra [dev]` + resource): a dev entry never covers the same finding in prod. Entries written before 2026-12-12 name only the root and match nothing: record them again. A new instance of the same rule still fails, as does a new finding that replaces a fixed one. Rules are never disabled. Expired entries stop tolerating. `baseline.py prune` removes entries whose finding is gone. Review `harness/baseline.json` changes like code.
 
 ## Record a false positive
 
@@ -56,7 +56,7 @@ Some findings are wrong for the code. For example, tflint reports a data source 
 data "aws_subnet" "private" {
 ```
 
-The general form is `# tflint-ignore: <rule>`; for Checkov, `#checkov:skip=<ID>: <reason>` inside the resource, or an entry in `.checkov.yaml` for a rule that does not apply to the whole project. Name one rule, never `all`, and review the line like code.
+The general form is `# tflint-ignore: <rule>`; for Checkov, `#checkov:skip=<ID>: <reason>` inside the resource, or an entry in `.checkov.yaml` for a rule that does not apply to the whole project. Name one rule, never `all`, and review the line like code. `check` fails a `#checkov:skip` with no reason after the ID: a skip is how a failing check quietly passes, so it has to say why.
 
 ## Verify a deployment
 
@@ -72,6 +72,8 @@ A probe with `repeat` sends the request up to 50 times (within `max_seconds`, at
 Exit 0 PASS, 1 FAIL, 2 UNVERIFIED (for example, logs not in yet: rerun, do not report a pass), 3 wrong target. Paste the last line as evidence.
 
 `verify` fails while a rollout runs. To probe through one, run `verify_deployment.py watch-rollout . --expect-account ... --expect-region ...` next to the apply: it fails on any failed request and lists the instances and `source_sha256` values that answered. `references/deployment-workflows.md` has the results and how a workflow runs it. The repeated probes and `watch-rollout` are unit-tested only, not yet run against a sandbox account.
+
+Checks prove an alarm exists; `verify_deployment.py prove-alarms . --expect-account ... --expect-region ...` proves it reaches the topic. It sets each alarm in the `alarm_names` output to ALARM, reads the alarm history until each action is recorded, and sets the alarm back to OK. A failed SNS publish (a key policy CloudWatch cannot use, a deleted topic) is FAIL with CloudWatch's message; no record within `--wait` is UNVERIFIED; an alarm already in ALARM is left alone. Every subscriber gets two notifications per alarm, so run it in a sandbox, or tell the people on the topic first. It needs `cloudwatch:SetAlarmState`, which the read-only agent role does not have: a person or the deploy workflow runs it.
 
 After a sandbox teardown, `verify_deployment.py residue --project-tag NAME --environment ENV ...` lists anything still tagged with the project.
 

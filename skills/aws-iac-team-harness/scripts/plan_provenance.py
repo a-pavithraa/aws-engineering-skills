@@ -11,6 +11,9 @@ FACTS: --commit --account --region --root --environment --terraform-version --ba
 it observes (its own commit, `aws sts get-caller-identity` account, ...). Any mismatch, or a
 plan file whose SHA-256 changed, exits 1 and names the field. Terraform itself refuses a
 saved plan whose state has moved on ("Saved plan is stale"): then plan and approve again.
+
+Files under `build/` next to the plan (a Lambda ZIP from archive_file) are bound too: the
+apply reads them from disk, so the apply job must receive the planned bytes, not rebuild them.
 """
 
 import argparse
@@ -19,11 +22,18 @@ import json
 import sys
 from pathlib import Path
 
+BUILD = "build"
 FACTS = ("commit", "account", "region", "root", "environment", "terraform_version", "backend")
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def artifacts(plan: Path) -> dict:
+    build = plan.parent / BUILD
+    return {f"{BUILD}/{path.relative_to(build).as_posix()}": sha256(path)
+            for path in sorted(build.rglob("*")) if path.is_file()}
 
 
 def main(argv=None):
@@ -37,7 +47,8 @@ def main(argv=None):
 
     observed = {fact: getattr(args, fact) for fact in FACTS}
     if args.command == "write":
-        args.meta.write_text(json.dumps({**observed, "plan_sha256": sha256(args.plan)}, indent=2) + "\n",
+        args.meta.write_text(json.dumps({**observed, "plan_sha256": sha256(args.plan),
+                                              "artifacts": artifacts(args.plan)}, indent=2) + "\n",
                              encoding="utf-8")
         print(f"plan bound to commit {args.commit}, account {args.account}, {args.region}, {args.root}")
         return 0
@@ -47,6 +58,12 @@ def main(argv=None):
                 for fact in FACTS if recorded.get(fact) != observed[fact]]
     if recorded.get("plan_sha256") != sha256(args.plan):
         problems.append("checksum: the plan file is not the one that was approved")
+    present = artifacts(args.plan)
+    for name, digest in recorded.get("artifacts", {}).items():
+        if name not in present:
+            problems.append(f"artifact {name}: missing; upload it with the plan")
+        elif present[name] != digest:
+            problems.append(f"artifact {name}: not the file that was planned")
     if problems:
         print("refusing to apply:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1

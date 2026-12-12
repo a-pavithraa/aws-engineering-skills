@@ -1,5 +1,7 @@
 _subdirectory: template
 _templates_suffix: .jinja
+# With _subdirectory, Copier drops its default excludes: test runs leave these in template/.
+_exclude: ["__pycache__", "*.py[co]", ".pytest_cache"]
 
 project_name:
   type: str

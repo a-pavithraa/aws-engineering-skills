@@ -25,8 +25,12 @@ SKILL = Path(__file__).resolve().parents[1]
 ASSETS = SKILL / "assets" / "project"
 LOCK = Path("harness") / "lock.json"
 SECTION_KEY = "AGENTS.md#harness"
-BEGIN, END = "<!-- harness:begin -->", "<!-- harness:end -->"
+# Named for this harness: other harnesses (such as the Spring Boot team harness) mark their own
+# AGENTS.md section <!-- harness:begin -->, which releases before 2026-12-11 also used.
+BEGIN, END = "<!-- aws-iac-harness:begin -->", "<!-- aws-iac-harness:end -->"
+LEGACY_BEGIN, LEGACY_END = "<!-- harness:begin -->", "<!-- harness:end -->"
 SECTION_RE = re.compile(re.escape(BEGIN) + r"\n(.*?)" + re.escape(END), re.DOTALL)
+LEGACY_RE = re.compile(re.escape(LEGACY_BEGIN) + r"\n(.*?)" + re.escape(LEGACY_END), re.DOTALL)
 
 
 def digest(text: str) -> str:
@@ -92,8 +96,14 @@ class Installer:
         wanted = (ASSETS / "AGENTS.section.md").read_text(encoding="utf-8").replace("\r\n", "\n")
         text = target.read_text(encoding="utf-8").replace("\r\n", "\n") if target.is_file() else ""
         match = SECTION_RE.search(text)
+        legacy = None if match else LEGACY_RE.search(text)
+        # A legacy section is ours only if the lock says this harness wrote it; otherwise it is another tool's.
+        if legacy and SECTION_KEY in self.lock:
+            match = legacy
         present = match.group(1) if match else None
         action = self.decide(SECTION_KEY, present, wanted)
+        if match is legacy and action == "up to date":
+            action = "updated"
         self.wanted_digest = digest(wanted)
         block = f"{BEGIN}\n{wanted}{END}"
         if action == "added":

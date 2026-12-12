@@ -177,6 +177,28 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual("UNVERIFIED", result.status)
         self.assertIn("eu-west-1", " ".join(result.reasons))
 
+    def test_an_apps_own_image_is_gated_on_the_infrastructure_not_the_runtime(self):
+        far_past_the_python_runway = date(2029, 12, 1)
+
+        result = profiles.resolve(SKILL / "profiles", "ecs-web", "app", "arm64", "container",
+                                  far_past_the_python_runway, region="us-east-1")
+
+        self.assertEqual("PASS", result.status, result.reasons)
+        self.assertEqual("ecs-web.python3.13-arm64-container", result.profile_id)
+
+    def test_an_apps_own_image_still_needs_a_tested_architecture_and_region(self):
+        for arch, region in [("x86_64", "us-east-1"), ("arm64", "eu-west-1")]:
+            with self.subTest(arch=arch, region=region):
+                result = profiles.resolve(SKILL / "profiles", "ecs-web", "app", arch, "container", TODAY, region=region)
+
+                self.assertEqual("UNVERIFIED", result.status)
+
+    def test_only_a_container_pattern_takes_an_apps_own_image(self):
+        result = profiles.resolve(SKILL / "profiles", "apigw-lambda", "app", "arm64", "zip", TODAY, region="us-east-1")
+
+        self.assertEqual("FAIL", result.status)
+        self.assertIn("container", result.reasons[0])
+
     def test_unknown_combination_is_unverified(self):
         for runtime, arch in [("python3.13", "x86_64"), ("python3.14", "arm64"), ("nodejs22.x", "arm64")]:
             with self.subTest(runtime=runtime, arch=arch):

@@ -311,6 +311,15 @@ class VerifyTest(VerifierCase):
 
         self.assertEqual("FAIL", self.status(report, "alarms"))
 
+    def test_alarm_that_has_never_evaluated_is_unverified_not_pass(self):
+        clients = FakeClients(self.project, code_sha=zip_sha(self.project.zip_bytes),
+                              alarms={"svc-dev-lambda-errors": "INSUFFICIENT_DATA"})
+
+        report = self.verify(clients=clients)
+
+        self.assertEqual("UNVERIFIED", self.status(report, "alarms"))
+        self.assertIn("INSUFFICIENT_DATA", next(c["detail"] for c in report["checks"] if c["id"] == "alarms"))
+
     def test_summary_line_names_counts(self):
         report = self.verify()
 
@@ -620,6 +629,37 @@ class EcsVerifyTest(VerifierCase):
 
         self.assertEqual("FAIL", self.status(report, "probe:hello"))
         self.assertIn("secrets_loaded", json.dumps(report))
+
+    def expect_secrets_from_output(self):
+        probes = self.project.root / ".verify" / "probes.json"
+        config = json.loads(probes.read_text(encoding="utf-8"))
+        config["probes"][0]["expect_json_from_outputs"] = {"secrets_loaded": "secret_names"}
+        probes.write_text(json.dumps(config), encoding="utf-8")
+
+    def test_secrets_from_another_project_are_expected_from_the_applied_outputs(self):
+        self.expect_secrets_from_output()
+        self.project.outputs["secret_names"] = ["JWT_SECRET", "DB_USER"]
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": ["JWT_SECRET", "DB_USER"]}))
+
+        self.assertEqual("PASS", self.status(report, "probe:hello"), report)
+
+    def test_a_secret_the_outputs_name_but_the_task_lacks_fails(self):
+        self.expect_secrets_from_output()
+        self.project.outputs["secret_names"] = ["JWT_SECRET", "DB_USER"]
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": ["JWT_SECRET"]}))
+
+        self.assertEqual("FAIL", self.status(report, "probe:hello"))
+        self.assertIn("output secret_names", json.dumps(report))
+
+    def test_infra_older_than_the_probe_fails_by_name(self):
+        self.expect_secrets_from_output()
+
+        _, report = self.run_ecs(http=FakeEcsHttp(self.source, extra={"secrets_loaded": []}))
+
+        self.assertEqual("FAIL", self.status(report, "probe:hello"))
+        self.assertIn("Terraform output secret_names is missing", json.dumps(report))
 
     def test_task_running_another_image_fails(self):
         _, report = self.run_ecs(task_digests=(DIGEST, "sha256:" + "b" * 64))
@@ -1325,6 +1365,119 @@ def done(deployment_id):
 def rolling(new, old):
     return [{"id": new, "status": "PRIMARY", "rolloutState": "IN_PROGRESS"},
             {"id": old, "status": "DRAINING", "rolloutState": "COMPLETED"}]
+
+
+TOPIC = f"arn:aws:sns:{REGION}:{ACCOUNT}:svc-dev-alarms"
+
+
+class FakeAlarmClients(FakeClients):
+    """CloudWatch that records set_alarm_state and answers alarm history from a script.
+
+    history: alarm name -> list of (HistorySummary, HistoryData) pairs, returned once the alarm has been set to ALARM
+    after `after_polls` history reads."""
+    def __init__(self, project, alarms, history, after_polls=0, **kwargs):
+        super().__init__(project, subscriptions=[{"SubscriptionArn": f"{TOPIC}:sub-1"}], **kwargs)
+        self.alarm_defs, self.history, self.after_polls = alarms, history, after_polls
+        self.states, self.polls, self.starts = [], 0, []
+
+    def _cloudwatch(self):
+        fake = self
+
+        class CloudWatch:
+            def describe_alarms(self, AlarmNames):
+                return {"MetricAlarms": [dict(a, AlarmName=n, StateUpdatedTimestamp=len(fake.states))
+                                         for n, a in fake.alarm_defs.items() if n in AlarmNames]}
+
+            def set_alarm_state(self, AlarmName, StateValue, StateReason):
+                fake.states.append((AlarmName, StateValue))
+
+            def describe_alarm_history(self, AlarmName, HistoryItemType, StartDate, ScanBy):
+                fake.starts.append(StartDate)
+                fake.polls += 1
+                fired = (AlarmName, "ALARM") in fake.states and fake.polls > fake.after_polls
+                return {"AlarmHistoryItems": [{"HistorySummary": s, "HistoryData": json.dumps(d)}
+                                              for s, d in fake.history.get(AlarmName, [])] if fired else []}
+        return CloudWatch()
+
+
+class ProveAlarmsTest(unittest.TestCase):
+    def setUp(self):
+        self.project = Project()
+        self.addCleanup(self.project.cleanup)
+
+    def prove(self, alarms, history, after_polls=0, wait=30):
+        self.clients = FakeAlarmClients(self.project, alarms, history, after_polls)
+        clock = FakeClock()
+        outputs = dict(self.project.outputs, alarm_names=list(alarms))
+        verifier = vd.Verifier(self.project.root, "infra", outputs, self.clients, FakeHttp(),
+                               vd.Target(ACCOUNT, REGION), waits=vd.Waits(interval=5), sleep=clock.sleep,
+                               clock=clock.time)
+        return verifier.prove_alarms(wait=wait)
+
+    def check(self, report, name):
+        return next(c for c in report["checks"] if c["id"] == f"alarm-action:{name}")
+
+    def test_action_that_ran_passes_and_the_alarm_is_set_back_to_ok(self):
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "OK", "AlarmActions": [TOPIC]}},
+                            {"svc-dev-lambda-errors": [(f"Successfully executed action {TOPIC}",
+                                                        {"actionState": "Succeeded", "error": None})]}, after_polls=2)
+
+        self.assertEqual(0, report["exit_code"], report)
+        self.assertEqual("PASS", self.check(report, "svc-dev-lambda-errors")["status"])
+        self.assertEqual([("svc-dev-lambda-errors", "ALARM"), ("svc-dev-lambda-errors", "OK")], self.clients.states)
+        self.assertEqual({1}, set(self.clients.starts), "history is read from the ALARM transition on")
+
+    def test_record_for_a_topic_with_a_longer_name_is_not_this_alarms(self):
+        other = f"{TOPIC}-2"
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "OK", "AlarmActions": [TOPIC]}},
+                            {"svc-dev-lambda-errors": [(f"Successfully executed action {other}",
+                                                        {"notificationResource": other})]}, wait=10)
+
+        self.assertEqual("UNVERIFIED", self.check(report, "svc-dev-lambda-errors")["status"])
+
+    def test_action_that_failed_fails_with_the_history_summary(self):
+        # The record CloudWatch wrote for a topic on alias/aws/sns (HARNESS_AWS_3's case), sandbox 2026-12-10.
+        failed = (f"Failed to execute action {TOPIC}",
+                  {"actionState": "Failed", "notificationResource": TOPIC,
+                   "error": "CloudWatch Alarms does not have authorization to access the SNS topic encryption key."})
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "OK", "AlarmActions": [TOPIC]}},
+                            {"svc-dev-lambda-errors": [failed]})
+
+        self.assertEqual(1, report["exit_code"])
+        self.assertIn("encryption key", self.check(report, "svc-dev-lambda-errors")["detail"])
+        self.assertEqual("OK", self.clients.states[-1][1])
+
+    def test_no_action_recorded_in_time_is_unverified_and_still_reset(self):
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "INSUFFICIENT_DATA", "AlarmActions": [TOPIC]}},
+                            {}, wait=20)
+
+        self.assertEqual(2, report["exit_code"])
+        self.assertEqual("UNVERIFIED", self.check(report, "svc-dev-lambda-errors")["status"])
+        self.assertEqual(("svc-dev-lambda-errors", "OK"), self.clients.states[-1])
+
+    def test_alarm_already_firing_is_not_touched(self):
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "ALARM", "AlarmActions": [TOPIC]}}, {})
+
+        self.assertEqual("UNVERIFIED", self.check(report, "svc-dev-lambda-errors")["status"])
+        self.assertEqual([], self.clients.states)
+
+    def test_alarm_without_actions_is_unverified_not_set(self):
+        report = self.prove({"svc-dev-lambda-errors": {"StateValue": "OK", "AlarmActions": []}}, {})
+
+        self.assertEqual("UNVERIFIED", self.check(report, "svc-dev-lambda-errors")["status"])
+        self.assertEqual([], self.clients.states)
+
+    def test_wrong_account_touches_nothing(self):
+        self.clients = FakeAlarmClients(self.project, {"svc-dev-lambda-errors": {"StateValue": "OK",
+                                                                                 "AlarmActions": [TOPIC]}}, {},
+                                        account="999999999999")
+        verifier = vd.Verifier(self.project.root, "infra", self.project.outputs, self.clients, FakeHttp(),
+                               vd.Target(ACCOUNT, REGION), sleep=lambda s: None)
+
+        report = verifier.prove_alarms(wait=10)
+
+        self.assertEqual(3, report["exit_code"])
+        self.assertEqual([], self.clients.states)
 
 
 class WatchRolloutTest(unittest.TestCase):

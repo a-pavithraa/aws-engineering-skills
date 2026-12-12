@@ -53,3 +53,8 @@ output "secret_name" {
   description = "Secrets Manager secret that holds the app's secrets as JSON keys; null without secret_names. Set its value before the service starts."
   value       = length(aws_secretsmanager_secret.app) > 0 ? aws_secretsmanager_secret.app[0].name : null
 }
+
+output "secret_names" {
+  description = "Every secret the task receives (secret_names, then secret_refs), in the order the app lists them; the verifier compares the app's answer with it."
+  value       = local.secret_names
+}

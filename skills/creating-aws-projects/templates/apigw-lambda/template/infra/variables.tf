@@ -99,3 +99,25 @@ variable "throttle_burst_limit" {
   type        = number
   default     = 100
 }
+
+variable "log_destination_arn" {
+  type        = string
+  default     = ""
+  description = "Where to copy this project's logs for Kibana, Grafana, Splunk or another tool: a CloudWatch Logs destination (usually in a central account), a Firehose stream, a Kinesis stream or a Lambda function. Empty when the platform team already ships every log group (an account-level subscription filter or log centralization)."
+
+  validation {
+    condition     = var.log_destination_arn == "" || can(regex("^arn:aws[a-z-]*:(logs|firehose|kinesis|lambda):", var.log_destination_arn))
+    error_message = "log_destination_arn: empty, or the ARN of a CloudWatch Logs destination, a Firehose stream, a Kinesis stream or a Lambda function."
+  }
+}
+
+variable "log_destination_role_arn" {
+  type        = string
+  default     = ""
+  description = "Role CloudWatch Logs assumes to put records on a Firehose or Kinesis log_destination_arn. A Logs destination and a Lambda function take none: their own policies allow CloudWatch Logs."
+
+  validation {
+    condition     = can(regex("^arn:aws[a-z-]*:(firehose|kinesis):", var.log_destination_arn)) == (var.log_destination_role_arn != "")
+    error_message = "log_destination_role_arn: required for a Firehose or Kinesis log_destination_arn, and only for those."
+  }
+}
