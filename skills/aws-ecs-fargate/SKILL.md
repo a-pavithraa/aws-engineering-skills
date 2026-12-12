@@ -94,7 +94,7 @@ alarms {
 ```
 
 - The circuit breaker sees only tasks that do not reach RUNNING or that fail health checks. A release that starts and then answers 5xx passes it. The `alarms` block fails the deployment and rolls it back when a named alarm goes to ALARM after the deployment.
-- If an alarm is already in ALARM when a deployment starts, ECS does not watch alarms for that deployment. Offer a `deploy_alarm_rollback` variable so one apply can ship a fix while the alarm fires, and put it back in the same change.
+- If an alarm is already in ALARM when a deployment starts, ECS does not watch alarms for that deployment. Offer a `deploy_alarm_rollback` variable so one apply can ship a fix while the alarm fires, and put it back in the same change. ECS polls `DescribeAlarms`, and a throttled poll can miss an alarm, so keep the circuit breaker on as well.
 - An `alarms` block needs the alarms to exist, which needs `cloudwatch:PutMetricAlarm` in the deployer's grant.
 - `health_check_grace_period_seconds` covers slow starts (JVM start, migrations). Set it from a measured start time. ECS rejects it on a service with no `load_balancer` block, so when that block is dynamic, make the grace period `null` in the same condition.
 - **Blue/green, linear and canary are built into the `ECS` controller** (`deployment_configuration { strategy = "LINEAR" | "CANARY" | "BLUE_GREEN", bake_time_in_minutes }`, provider 6.x). `CODE_DEPLOY` is the older route. All three need a second target group and listener rules, and an infrastructure role that lets ECS edit them (`load_balancer.advanced_configuration`). On a load balancer a platform team owns, that is a second request to them; `ROLLING` with the circuit breaker and an `alarms` block needs nothing new. A `strategy` without `bake_time_in_minutes` or alarms leaves no window in which a rollback can happen.
@@ -108,15 +108,20 @@ alarms {
 
 - Create `/ecs/<service>` in Terraform with `retention_in_days`, and leave out `awslogs-create-group`. Then the execution role needs no `logs:CreateLogGroup`, and the logs expire.
 - Alarm, with an SNS topic that someone receives, on:
-  - `HTTPCode_Target_5XX_Count`, with both the `TargetGroup` and `LoadBalancer` dimensions. On a shared load balancer, the metric with only the `LoadBalancer` dimension counts other teams' errors. A fixed count is too loud at busy times and blind at quiet ones; alarm on the share instead, `IF(requests >= 20, 100 * errors / requests, 0)` over 3 of 3 minutes, with the request floor so one error in a quiet minute does not page. Take numerator and denominator from the same target-group scope. `HTTPCode_ELB_5XX_Count` exists only per load balancer, and mixing scopes lets the share pass 100 %;
-  - `HealthyHostCount` below the desired count for the target group. `RunningTaskCount` exists only with Container Insights;
-  - the DLQ depth of every queue the service consumes;
-  - tasks stopped by the load balancer. An EventBridge rule on `ECS Task State Change` with `lastStatus = STOPPED` and `stoppedReason` prefix `Task failed ELB health checks` catches a task that started and then failed its health checks. A crashed container shows `Essential container in task exited`, and a normal deployment shows `Scaling activity initiated by`. Check the pattern with `aws events test-event-pattern` against all three before you rely on it.
+  - the 5xx share, which the `alarms` block names. Take `HTTPCode_Target_5XX_Count` with both the `TargetGroup` and `LoadBalancer` dimensions. On a shared load balancer, the metric with only the `LoadBalancer` dimension counts other teams' errors. A fixed count is too loud at busy times and blind at quiet ones, and during a deployment the old tasks' successes dilute the new task's errors; alarm on the share instead, `IF(requests >= 20, 100 * errors / requests, 0)` over 3 of 3 minutes, with the request floor so one error in a quiet minute does not page. Take numerator and denominator from the same scope: mixing scopes lets the share pass 100 %;
+  - on a load balancer that serves only this service, add `HTTPCode_ELB_5XX_Count` to the errors, and take every metric of the share with the `LoadBalancer` dimension alone. It counts the 502s and 504s that the load balancer answers itself when a new task hangs or crashes, which the target metric misses, and AWS recommends it for the rollback alarm. It exists only per load balancer, so on a shared one it would roll back your deployment for other teams' errors. Make "the load balancer serves only this service" a variable with no default, so each environment states it;
+  - `HealthyHostCount` for the target group: below 1 as critical, and below the desired count as a warning once it is above 1. `RunningTaskCount` exists only with Container Insights;
+  - for every queue the service consumes, the DLQ depth, and the main queue's `ApproximateAgeOfOldestMessage`. A stuck consumer leaves messages ageing in the main queue, not in the DLQ.
+- Treat missing data as not breaching on the rollback alarm, so a quiet period does not block a deployment. A service that scales to 0 on a schedule must not have alarms that treat missing data as breaching, such as no healthy targets: every night would look like an outage.
+- Send ECS events to the same topic with EventBridge. They are free, and catch what no metric alarm does:
+  - tasks stopped by the load balancer. An EventBridge rule on `ECS Task State Change` with `lastStatus = STOPPED` and `stoppedReason` prefix `Task failed ELB health checks` catches a task that started and then failed its health checks. A crashed container shows `Essential container in task exited`, and a normal deployment shows `Scaling activity initiated by`. Check the pattern with `aws events test-event-pattern` against all three before you rely on it;
+  - `ECS Deployment State Change` with `eventName = SERVICE_DEPLOYMENT_FAILED`. ECS sends it only for services with the circuit breaker on.
+- A topic encrypted with the AWS managed key `aws/sns` takes no messages from CloudWatch alarms or EventBridge, and nothing reports the failure. Its key policy cannot be changed to allow them. Where a platform team owns the topic, ask for a customer managed key whose policy allows `cloudwatch.amazonaws.com` and `events.amazonaws.com`.
 - A metric math sum such as `m1 + m2` needs no `FILL()` to keep an alarm alive. Missing values count as 0 in `+ - * /`.
 - The `awslogs` driver has defaulted to `non-blocking` mode with a 10 MB buffer since 2025-06-25. When the buffer is full, log lines are lost. Set `mode` on purpose.
-- For metrics, traces and log routing beyond this, including whether to add a sidecar (CloudWatch agent, OpenTelemetry collector, FireLens), how to wire it, and sending telemetry to Grafana or another OTLP backend, read [`references/observability.md`](references/observability.md). Most services need no sidecar.
+- For metrics, traces and log routing beyond this, including Container Insights levels, custom metrics from several tasks, masking regulated data in logs, whether to add a sidecar (CloudWatch agent, OpenTelemetry collector, FireLens), how to wire it, and sending telemetry to Grafana or another OTLP backend, read [`references/observability.md`](references/observability.md). Most services need no sidecar.
 
-> *Sources: [ECS stopped reasons](https://repost.aws/knowledge-center/ecs-run-task-cluster) · verified 2026-11-28; [Metric math](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html) · verified 2026-11-28*
+> *Sources: [ECS stopped reasons](https://repost.aws/knowledge-center/ecs-run-task-cluster) · verified 2026-11-28; [Metric math](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html) · verified 2026-11-28; [ALB CloudWatch metrics](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-cloudwatch-metrics.html) · verified 2026-11-21*
 
 ## When a task does not start
 
@@ -152,6 +157,12 @@ Check each item. Each one breaks quietly when a second task starts:
 
 With one task, the service runs in one Availability Zone at a time, and every deployment replaces it.
 
+With several tasks:
+
+- `stopTimeout` (30 s by default on Fargate, at most 120 s) must be longer than the application's own shutdown wait, for example a scheduler that finishes its running job. Otherwise ECS kills the job halfway through every deployment.
+- To see one bad task, use Container Insights with enhanced observability, which adds task and container metrics. Application metrics should carry no task dimension (`references/observability.md`).
+- Size the healthy-target and missing-telemetry alarms from `desired_count`, not from a number written into the alarm.
+
 ## Review checklist
 
 Report each item as PASS, FAIL or NOT APPLICABLE:
@@ -159,8 +170,8 @@ Report each item as PASS, FAIL or NOT APPLICABLE:
 1. Platform-owned inputs are data sources with checks, and the root creates nothing that the platform team owns.
 2. Secrets use `valueFrom` with a JSON key, the values are set outside Terraform, and the rotation runbook includes a new deployment.
 3. Image tags are immutable and are not `latest`, and the lifecycle policy cannot expire an image that any environment runs.
-4. Circuit breaker with rollback, an `alarms` block on a user-facing alarm, and a post-apply check that the new revision completed.
-5. The log group is created in Terraform with retention, and the `awslogs` `mode` is set on purpose. Alarms use target-group dimensions and notify someone.
+4. Circuit breaker with rollback, an `alarms` block on a 5xx share that includes the load balancer's own 5xx when the load balancer is not shared, and a post-apply check that the new revision completed.
+5. The log group is created in Terraform with retention, and the `awslogs` `mode` is set on purpose. Alarms use target-group dimensions on a shared load balancer, and notify a topic that CloudWatch and EventBridge can publish to. Task stops and failed deployments reach the same topic.
 6. Each sidecar is justified by `references/observability.md` (step 5 or 6, or a backend other than CloudWatch), and is non-essential with its own memory and logs. The rollback alarm stays in CloudWatch. Traces of regulated data are redacted.
 7. The task security group allows ingress only from the load balancer's group.
 8. If `desired_count` can be above 1, the five items above are handled.
