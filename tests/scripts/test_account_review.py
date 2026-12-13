@@ -664,6 +664,18 @@ class ReviewFindingsFixTest(unittest.TestCase):
         for path in re.findall(r'<path d="M([^"]+)"', svg):
             numbers = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", path)]
             self.assertTrue(all(0 <= x <= width for x in numbers[0::2]) and all(0 <= y <= height for y in numbers[1::2]), path)
+        many = [f"arn:aws:sqs:{self.REGION}:arv-q{i:02}" for i in range(18)]
+        dlq = f"arn:aws:sqs:{self.REGION}:arv-dlq"
+        fan = {"name": "arv-fan", "outside": {},
+               "resources": [{"arn": q, "name": q.rsplit(":", 1)[1], "type": "queue", "tier": 3 if q == many[0] else None,
+                              "rules": ["SQS_NO_ALARM"] if q == many[0] else []} for q in many + [dlq]],
+               "edges": [[q, dlq, "dead-letter queue"] for q in many]}
+        svg = render.flow(fan)
+        self.assertEqual(2, svg.count("<g><title>"))  # 18 alike queues are one stacked box, beside their dead-letter queue
+        self.assertIn(">18 queues</text>", svg)
+        self.assertIn(">same links, 1 to fix</text>", svg)
+        self.assertIn("arv-q00, arv-q01", svg)
+        self.assertLess(int(re.search(r'viewBox="0 0 \d+ (\d+)"', svg).group(1)), 120)
         alone = {"name": render.ALONE, "stacks": [], "resources": [], "edges": [[rule_arn, fn, "triggers"]]}
         self.assertNotIn("Linked by", render.reason(alone))
 
@@ -801,7 +813,7 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(checks)
         self.assertFalse([x for x in lines if "run-check" in x and not x.startswith(("<span class=small>Check</span>", "<code>"))])
         self.assertTrue(all("run-check" not in x for x in lines if "put-" in x or "delete" in x or "set-" in x))
-        for container in re.findall(r'(?:<li|<details class="task fold"[^>]*?) data-finding="([^"]*)"', page):
+        for container in re.findall(r'(?:<li|<details class="task fold"[^>]*?|<div class="first-step") data-finding="([^"]*)"', page):
             rule, _, arn = html.unescape(container).partition(" ")
             self.assertIn((rule, arn), serve.findings_in(page))
 
@@ -1138,6 +1150,39 @@ console.log(JSON.stringify([merged([a], [], false), merged([a], [b], false), mer
 
 
 class RenderTest(unittest.TestCase):
+    def test_monitoring_puts_the_worst_first_and_drops_columns_nothing_applies_to(self):
+        rows = review.build(snapshot("admin"))["monitoring"]
+        panel = render.monitoring_panel(rows)
+        for kind, title in render.TYPE_PLURALS.items():
+            mine = [r for r in rows if r["type"] == kind]
+            if not mine:
+                continue
+            table = panel.split(f">{title} (", 1)[1].split("</table>", 1)[0]
+            grades = re.findall(r'</span> (at risk|can be better|can\'t tell|good)</td>', table)
+            self.assertEqual(sorted(grades, key=list(render.GRADES).index), grades, title)
+            for i, (column, _, _) in enumerate(mine[0]["cells"]):
+                applies = any(r["cells"][i][1] != "n/a" for r in mine)
+                self.assertEqual(applies, f"<th>{html.escape(column)}</th>" in table, f"{title}: {column}")
+
+    def test_findings_can_be_narrowed_to_one_kind_or_owner_before_deciding_in_bulk(self):
+        report = review.build(snapshot("admin"))
+        open_ = [f for f in report["findings"] if not f.get("baselined")]
+        page = render.page(report)
+        for select, key in (("rule", "rule"), ("owner", "owner")):
+            menu = page.split(f'<select id="{select}"', 1)[1].split("</select>", 1)[0]
+            counts = {html.unescape(v): int(n) for v, n in re.findall(r'<option value="([^"]+)">[^<]* \((\d+)\)</option>', menu)}
+            self.assertEqual({v: sum(1 for f in open_ if f[key] == v) for v in {f[key] for f in open_}}, counts, select)
+            self.assertEqual(sorted(counts.values(), reverse=True), list(counts.values()))
+        self.assertEqual(len(open_), len(re.findall(r'<details class="row fold"[^>]* data-owner="', page)))
+        self.assertNotIn("fix by", page.split('<div class="bulk"', 1)[1].split("</div>", 1)[0])  # bulk only accepts
+
+    def test_each_drawing_has_its_own_arrow(self):
+        page = render.page(review.build(snapshot("admin")))
+        markers = re.findall(r'<marker id="([^"]+)"', page)
+        self.assertGreater(len(markers), 1)
+        self.assertEqual(len(markers), len(set(markers)))
+        self.assertLessEqual(set(re.findall(r'marker-end="url\(#([^)]+)\)"', page)), set(markers))
+
     def test_names_are_escaped(self):
         data = snapshot("admin")
         for call in data["calls"]:

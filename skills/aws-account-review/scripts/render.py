@@ -86,7 +86,8 @@ CSS = """
 *{box-sizing:border-box}html{background:var(--paper)}
 body{margin:0;font:15px/1.5 var(--body);color:var(--ink)}
 .wrap{max-width:1180px;margin:0 auto;padding:0 28px}
-header{background:var(--sheet);border-bottom:1px solid var(--line);padding:22px 0 0}
+header{background:var(--sheet);border-bottom:1px solid var(--line);padding:22px 0 18px}header:has(+.tabbar){border-bottom:0}
+.tabbar{position:sticky;top:0;z-index:10;background:var(--sheet);border-bottom:1px solid var(--line)}
 .where{color:var(--muted);font-size:14px;margin:0 0 16px;max-width:62em}
 table.summary{border:0;background:none;margin:0 0 14px;font-variant-numeric:tabular-nums}
 .summary caption{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
@@ -99,9 +100,9 @@ cursor:pointer;display:flex;gap:8px;align-items:center}.summary tbody th button:
 h1{font:600 clamp(24px,2.6vw,30px)/1.15 var(--head);letter-spacing:-.005em;margin:4px 0 4px}
 .triage{display:block;width:100%;height:22px;border-radius:3px;overflow:hidden}
 .sw{width:11px;height:11px;border-radius:2px;display:inline-block;flex:none}
-nav.tabs{display:flex;flex-wrap:wrap;gap:0 4px;margin-top:18px}
-.panel details,.panel section{scroll-margin-top:12px}
-nav.tabs button{font:500 15px var(--head);letter-spacing:.01em;border:0;background:none;color:var(--muted);padding:10px 14px 11px;
+nav.tabs{display:flex;gap:0 4px;overflow-x:auto;scrollbar-width:thin}
+.panel,.panel details,.panel section{scroll-margin-top:64px}
+nav.tabs button{font:500 15px var(--head);letter-spacing:.01em;border:0;background:none;color:var(--muted);padding:10px 10px 11px;
 border-bottom:3px solid transparent;cursor:pointer;white-space:nowrap}
 nav.tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--act)}
 nav.tabs .c{font-weight:400;color:var(--muted);margin-left:5px}
@@ -131,7 +132,7 @@ background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .pill.t1{border-color:var(--t1);color:var(--t1)}.pill.t2{border-color:var(--t2);color:#a6461a}.pill.t3{border-color:var(--t3);color:#806008}
 .pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#55703f}.pill.t0{border-color:var(--t0);color:var(--t0)}
 .pill.recent{background:#fff3df;border-color:#e6b467}
-.cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap{color:#a6461a;font-weight:600}
+.cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap,.cell.gap a{color:#a6461a;font-weight:600}
 .cell.unknown{color:var(--t0)}.cell.na{color:var(--muted)}
 .brief{border:1px solid #c9b8e6;background:#faf7ff;padding:14px 18px;margin:0 0 26px}
 .brief h3{margin:14px 0 4px}.brief .k{display:inline-block;min-width:5.5em;font-size:12px;color:var(--muted)}.brief p{margin:4px 0;max-width:62em}.brief .by{font-size:13px;line-height:1.6;color:var(--muted)}
@@ -158,6 +159,7 @@ details.task[open]>summary,details.wl[open]>summary{border-bottom:1px solid var(
 .body{padding:6px 18px 18px}.body>p{max-width:62em}
 .steps{display:grid;grid-template-columns:1fr 1fr;gap:12px 20px;margin:14px 0}
 .step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
+details.change>summary{cursor:pointer;color:var(--act);margin:2px 0}
 .cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;word-break:normal}.cmdline code span{display:inline-block;max-width:100%;overflow-wrap:anywhere}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
 .warn{font-size:13px;color:#7a4a00;background:#fff6e6;border:1px solid #f0d19a;padding:6px 10px;margin:10px 0}
 .body table,.wl table{border:0;border-bottom:1px solid var(--line)}
@@ -172,7 +174,10 @@ table.rank td{vertical-align:top}.rank td:first-child{display:flex;gap:10px}.num
 .tally{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.tally i{width:9px;height:9px;border-radius:50%;display:inline-block}
 .tools{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin:0 0 14px}
 .tools input,.tools select,.decide input,.decide select{font:inherit;font-size:14px;padding:4px 7px;border:1px solid var(--line);border-radius:4px;background:var(--sheet)}
-.tools input[type=search]{min-width:240px}
+.tools input[type=search]{min-width:240px}.tools select{max-width:260px}
+.bulk{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:-4px 0 14px;padding:10px 12px;background:var(--wash);border:1px solid var(--line)}
+.bulk[hidden]{display:none}.bulk p{flex:1 1 100%;margin:0}
+.bulk input{font:inherit;font-size:14px;padding:4px 7px;border:1px solid var(--line);border-radius:4px;background:var(--sheet)}
 .rows{background:var(--sheet);border:1px solid var(--line)}
 .rowhead,details.row>summary{display:grid;grid-template-columns:8px 10px minmax(0,2fr) minmax(0,1.6fr) 92px minmax(0,1fr) 150px;
 gap:4px 12px;align-items:start;padding:9px 12px}
@@ -215,6 +220,8 @@ background:var(--sheet);border-left:1px solid var(--line);box-shadow:-6px 0 18px
 .msg{max-width:94%;padding:9px 12px;border-radius:10px;font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
 .msg.owner{align-self:flex-end;background:#e1eef0;border:1px solid #c3d9de;border-bottom-right-radius:3px}
 .msg.agent{align-self:flex-start;background:var(--sheet);border:1px solid var(--line);border-bottom-left-radius:3px}
+.msg .cmd-block{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0;padding:8px;white-space:normal;
+background:var(--wash);border:1px solid var(--line);border-radius:6px}.msg .cmd-block code{flex:1 1 100%;overflow-wrap:anywhere}
 .msg ul{margin:6px 0 0;padding-left:18px;white-space:normal}.msg li{margin:2px 0}
 .msg .meta{display:block;font-size:11.5px;color:var(--muted);margin-top:6px;white-space:normal}
 .msg .meta.answered{color:var(--act);font-weight:600}
@@ -222,6 +229,7 @@ background:var(--sheet);border-left:1px solid var(--line);box-shadow:-6px 0 18px
 .chips{display:flex;flex-wrap:wrap;gap:6px}.chips:empty{display:none}
 .chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;font-size:12.5px;padding:2px 3px 2px 10px;
 border:1px solid #b4d0d6;border-radius:999px;background:#eef6f7;color:var(--act)}
+a.chip{padding:2px 10px;text-decoration:none}a.chip:hover{background:#d5e7ea}
 .chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip button{border:0;background:none;color:inherit;font-size:15px;line-height:1;padding:0 5px;border-radius:50%}
 .chip button:hover{background:#d5e7ea}
@@ -283,7 +291,7 @@ function reveal(id){
     if (node.tagName === 'DETAILS') node.open = true;
   }
   // The header is tall: a panel opened from the top would start below the fold and look like nothing happened.
-  (el.classList.contains('panel') ? document.querySelector('nav.tabs') : el).scrollIntoView({block: 'start'});
+  el.scrollIntoView({block: 'start'});
 }
 tabs.forEach((t, i) => {
   t.addEventListener('click', () => {
@@ -312,22 +320,30 @@ document.querySelectorAll('button.cmd').forEach(b => b.addEventListener('click',
 
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
+const ruleFilter = document.getElementById('rule'), ownerFilter = document.getElementById('owner');
+const filters = [search, tierFilter, typeFilter, ruleFilter, ownerFilter];
+const decidable = () => [...rows.children].filter(row => !row.dataset.out && row.querySelector('.decide select'));
 function filter(){
   const q = search.value.trim().toLowerCase(); let shown = 0;
   [...rows.children].forEach(row => {
     const ok = (!tierFilter.value || row.dataset.tier === tierFilter.value) && (!typeFilter.value || row.dataset.type === typeFilter.value)
+      && (!ruleFilter.value || row.dataset.id === ruleFilter.value) && (!ownerFilter.value || row.dataset.owner === ownerFilter.value)
       && (!q || row.textContent.toLowerCase().includes(q));
     if (ok) { delete row.dataset.out; shown++; } else row.dataset.out = '1';
   });
+  const narrowed = filters.some(f => f.value.trim());
   document.getElementById('shown').textContent = shown + ' of ' + rows.children.length + ' shown';
-  document.getElementById('show-all').hidden = !(q || tierFilter.value || typeFilter.value);
+  document.getElementById('show-all').hidden = !narrowed;
+  // Deciding in bulk only on a filtered set: one click must not decide every finding in the account.
+  const bulk = document.getElementById('bulk'), n = decidable().length;
+  bulk.hidden = !narrowed || !n; document.getElementById('bulk-n').textContent = n;
   if (rows.pager) rows.pager.reset();  // short lists have no pager
 }
-[search, tierFilter, typeFilter].forEach(el => el.addEventListener('input', filter));
-function showAll(){ search.value = tierFilter.value = typeFilter.value = ''; filter(); }
+filters.forEach(el => el.addEventListener('input', filter));
+function showAll(){ filters.forEach(f => f.value = ''); filter(); }
 document.getElementById('show-all').addEventListener('click', showAll);
 document.querySelectorAll('button[data-tier]').forEach(b => b.addEventListener('click', () => {
-  tierFilter.value = b.dataset.tier; search.value = ''; typeFilter.value = ''; filter(); reveal('findings');
+  filters.forEach(f => f.value = ''); tierFilter.value = b.dataset.tier; filter(); reveal('findings');
 }));
 const wlSearch = document.getElementById('wq'), wlList = document.getElementById('wl-list');
 function findWorkload(){
@@ -341,17 +357,53 @@ function findWorkload(){
   if (wlList.pager) wlList.pager.reset();
 }
 wlSearch.addEventListener('input', findWorkload);
-function clearFilters(){ search.value = tierFilter.value = typeFilter.value = wlSearch.value = ''; filter(); findWorkload(); }
+function clearFilters(){ filters.forEach(f => f.value = ''); wlSearch.value = ''; filter(); findWorkload(); }
 filter();
 activate(tabs[0].dataset.panel);
 if (location.hash) reveal(location.hash.slice(1));
 window.addEventListener('hashchange', () => reveal(location.hash.slice(1)));
 
-function mark(row, text, kind){ const state = row.querySelector('.state'); state.textContent = text; state.className = 'state ' + kind; }
-document.querySelectorAll('#rows .decide').forEach(box => ['input', 'change'].forEach(type => box.addEventListener(type, () => {
-  const row = box.closest('details.row');
-  if (row.querySelector('select').value) mark(row, 'Draft, not saved', 'draft'); else mark(row, '', '');
-})));
+const decisionsTab = document.getElementById('tab-decisions');
+function mark(row, text, kind){
+  const state = row.querySelector('.state'); state.textContent = text; state.className = 'state ' + kind;
+  const unsaved = rows.querySelectorAll('.state.draft').length;
+  let badge = decisionsTab.querySelector('.c');
+  if (!badge) { badge = document.createElement('span'); badge.className = 'c'; decisionsTab.append(badge); }
+  badge.textContent = unsaved ? unsaved + ' unsaved' : '';
+}
+function touched(row){ if (row.querySelector('select').value) mark(row, 'Draft, not saved', 'draft'); else mark(row, '', ''); }
+document.querySelectorAll('#rows .decide').forEach(box => ['input', 'change'].forEach(type => box.addEventListener(type, () =>
+  touched(box.closest('details.row')))));
+// The page keeps nothing: leaving it with drafts not copied loses them, a bulk decision on hundreds of rows included.
+window.addEventListener('beforeunload', e => { if (rows.querySelector('.state.draft')) e.preventDefault(); });
+const bulkOwner = document.getElementById('bulk-owner'), bulkStatus = document.getElementById('bulk-status');
+function fillOwner(row, owner){
+  const box = row.querySelector('input.owner');
+  if (!owner || box.value.trim()) return false;
+  box.value = owner; touched(row); return true;
+}
+document.getElementById('bulk-set-owner').addEventListener('click', () => {
+  const owner = bulkOwner.value.trim();
+  if (!owner) { bulkStatus.textContent = 'Write an owner first'; return; }
+  const shown = decidable(), set = shown.filter(row => fillOwner(row, owner)).length;
+  bulkStatus.textContent = 'Owner ' + owner + ' set on ' + set + '; ' + (shown.length - set) + ' already had one';
+});
+document.getElementById('bulk-accept').addEventListener('click', () => {
+  const until = document.getElementById('bulk-until').value, note = document.getElementById('bulk-note').value.trim();
+  if (!until) { bulkStatus.textContent = 'Pick the date the risk is accepted until'; return; }
+  let accepted = 0, kept = 0, ownerless = 0;
+  decidable().forEach(row => {
+    const select = row.querySelector('select');
+    if (select.value) { kept++; return; }
+    fillOwner(row, bulkOwner.value.trim());
+    if (!row.querySelector('input.owner').value.trim()) { ownerless++; return; }
+    select.value = 'accept until'; row.querySelector('input.until').value = until;
+    if (note && !row.querySelector('input.note').value.trim()) row.querySelector('input.note').value = note;
+    touched(row); accepted++;
+  });
+  bulkStatus.textContent = (accepted ? 'Accepted until ' + until + ' on ' + accepted + '. Copy the baseline to keep them' : 'None accepted')
+    + (kept ? '; ' + kept + ' kept their own decision' : '') + (ownerless ? '; ' + ownerless + ' have no owner: write one above' : '');
+});
 function decisions(done){
   const entries = [], missing = [];
   [...rows.children].forEach(row => {
@@ -475,13 +527,17 @@ if (agent) {
     note.placeholder = 'Your question (leave empty to ask why the report says this)';
     show(box);
   }
+  // A check is one click: it goes to the agent on its own, leaving whatever is being written in the panel alone.
+  function runCheck(button, quote, where, finding){
+    button.disabled = true; open(true);
+    post({text: '', items: [{kind: 'annotation', quote, where, finding, note: 'Run this read-only check and tell me what it shows.'}]},
+         () => {}).finally(() => { button.disabled = false; });
+  }
   document.querySelectorAll('.run-check').forEach(button => button.addEventListener('click', () => {
-    const at = button.closest('details.row, [data-finding], .panel'), row = button.closest('details.row');
+    const row = button.closest('details.row'), section = button.closest('.panel');
     const finding = row ? row.dataset.id + ' ' + row.dataset.resource : (button.closest('[data-finding]')?.dataset.finding || '');
-    const quote = button.parentElement.querySelector('code').textContent, section = button.closest('.panel');
-    add({key: 'run ' + quote, row, label: 'Run check · ' + (finding ? short(finding) : quote.slice(0, 24)),
-         item: {kind: 'annotation', quote, where: section ? $('tab-' + section.id).firstChild.textContent : 'Report', finding,
-                note: 'Run this read-only check and tell me what it shows.'}});
+    runCheck(button, button.parentElement.querySelector('code').textContent,
+             section ? $('tab-' + section.id).firstChild.textContent : 'Report', finding);
   }));
   // Ask why: on the conclusions and tasks, where a reader wants the reasoning; the quote is the claim beside it.
   document.querySelectorAll('.ask-why').forEach(button => button.addEventListener('click', () =>
@@ -516,20 +572,41 @@ if (agent) {
   panel.querySelectorAll('.starters button').forEach(b => b.addEventListener('click', () => { text.value = b.textContent; draw(); text.focus(); }));
   text.addEventListener('input', draw);
   text.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) sendButton.click(); });
-  sendButton.addEventListener('click', () => {
-    sendButton.disabled = true; $('ap-status').textContent = 'Sending…';
-    fetch('send', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Review-Token': agent.token},
-                   body: JSON.stringify(message())})
-      .then(r => r.json().then(body => { if (!r.ok) throw new Error(body.error || r.status); }))
-      .then(() => { queue.length = 0; text.value = ''; $('ap-status').textContent = 'Sent'; draw(); refresh(); })
+  function post(body, sent){
+    $('ap-status').textContent = 'Sending…';
+    return fetch('send', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Review-Token': agent.token},
+                          body: JSON.stringify(body)})
+      .then(r => r.json().then(answer => { if (!r.ok) throw new Error(answer.error || r.status); }))
+      .then(() => { sent(); $('ap-status').textContent = 'Sent'; draw(); refresh(); })
       .catch(e => { $('ap-status').textContent = 'Not sent: ' + e.message; draw(); });
+  }
+  sendButton.addEventListener('click', () => {
+    sendButton.disabled = true;
+    post(message(), () => { queue.length = 0; text.value = ''; });
   });
   $('ap-hide').addEventListener('click', () => open(false));
   toggle.addEventListener('click', () => open(true));
 
+  // Commands the agent quotes in backticks: Copy, and Run only when it reads and nothing chains another command.
+  const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$]/.test(cmd);
+  function rich(text){
+    return text.split(/(```[\\s\\S]*?```|`[^`\\n]+`)/).filter(Boolean).map(part => {
+      if (!part.startsWith('`')) return document.createTextNode(part);
+      const block = part.startsWith('```'), cmd = part.replace(block ? /^```[\\w-]*\\n?|```$/g : /^`|`$/g, '').trim();
+      const box = el('span', block || cmd.startsWith('aws ') ? 'cmd-block' : ''), copy = el('button', 'btn', 'Copy');
+      box.append(el('code', '', cmd));
+      if (!box.className) return box;
+      copy.type = 'button'; copy.addEventListener('click', () => copyText(cmd, copy)); box.append(copy);
+      if (readOnly(cmd)) {
+        const run = el('button', 'btn primary', 'Run it');
+        run.type = 'button'; run.addEventListener('click', () => runCheck(run, cmd, 'Agent reply', '')); box.append(run);
+      }
+      return box;
+    });
+  }
   function bubble(entry, entries, seen){
     const div = el('div', 'msg ' + entry.from);
-    if (entry.text) div.append(entry.text);
+    if (entry.text) div.append(...(entry.from === 'agent' ? rich(entry.text) : [entry.text]));
     if (entry.items.length) {
       const list = el('ul');
       entry.items.forEach(item => list.append(el('li', '', item.kind === 'decisions'
@@ -678,6 +755,7 @@ def flow(group):
     one = {ref: same[label] for ref, label in group["outside"].items()}
     edges = sorted({(one.get(s, s), one.get(d, d), k) for s, d, k in group["edges"]})
     edges = [(s, d, k) for s, d, k in edges if s in nodes and d in nodes and s != d]
+    nodes, edges = fold(nodes, edges)
     if not edges or len(nodes) > 24:
         return ""
     depth = {n: 0 for n in nodes}
@@ -688,9 +766,15 @@ def flow(group):
                 depth[d], changed = depth[s] + 1, True
         if not changed:
             break
-    columns = {}
+    columns, row_of = {}, {}
     for n in sorted(nodes, key=lambda n: (nodes[n]["type"] != "outside", nodes[n]["type"], nodes[n]["name"], n)):
         columns.setdefault(depth[n], []).append(n)
+    for key in sorted(columns):  # each box level with the boxes it comes from, so fewer links cross; ties keep name order
+        def pull(n):
+            rows = [row_of[s] for s, d, _ in edges if d == n and s in row_of]
+            return sum(rows) / len(rows) if rows else float("inf")
+        columns[key].sort(key=pull)
+        row_of.update({n: i for i, n in enumerate(columns[key])})
     bw, bh, gx, gy = 184, 40, 76, 14
     pos = {}
     for col, (_, members) in enumerate(sorted(columns.items())):
@@ -702,8 +786,10 @@ def flow(group):
     below = height + 6
     if back:
         height += 44
-    parts = ['<defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">'
+    arrow = f"arrow-{anchor(group['name'])}"  # one per drawing: ids are page-wide
+    parts = [f'<defs><marker id="{esc(arrow)}" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">'
              '<path d="M0,0 L8,4 L0,8 z" fill="#7d8c93"/></marker></defs>']
+    labelled = {}  # (source, target) -> labels already drawn: parallel edges share a path, so their labels stack
     for s, d, kind in edges:
         (x1, y1), (x2, y2) = pos[s], pos[d]
         dash = ' stroke-dasharray="4 3"' if "dead-letter" in kind or "OnFailure" in kind else ""
@@ -717,8 +803,12 @@ def flow(group):
             path = f"M{x1:.0f},{y1:.0f} C{x1 + bend:.0f},{y1:.0f} {x2 - bend:.0f},{y2:.0f} {x2 - 2:.0f},{y2:.0f}"
             label_y = (y1 + y2) / 2 - 4
         parts.append(f'<path d="{path}" '
-                     f'fill="none" stroke="#7d8c93" stroke-width="1.3"{dash} marker-end="url(#arrow)"><title>{esc(kind)}</title></path>')
-        label = link_label(kind)[0]
+                     f'fill="none" stroke="#7d8c93" stroke-width="1.3"{dash} marker-end="url(#{esc(arrow)})"><title>{esc(kind)}</title></path>')
+        label, drawn = link_label(kind)[0], labelled.setdefault((s, d), [])
+        if label in drawn:
+            continue
+        label_y += 12 * len(drawn)
+        drawn.append(label)
         parts.append(f'<text x="{(x1 + x2) / 2:.0f}" y="{label_y:.0f}" text-anchor="middle" font-size="10.5" '
                      f'font-family="Segoe UI,system-ui,sans-serif" fill="#41525c" stroke="#fff" stroke-width="3" '
                      f'paint-order="stroke">{esc(label)}</text>')
@@ -732,7 +822,13 @@ def flow(group):
         border = ' stroke-width="1" stroke-dasharray="3 3"' if outside else ' stroke-width="1.6"'
         stripe = "none" if outside else colour
         subtitle = TYPE_NAMES.get(node["type"], node["type"]) + (f", {len(node['rules'])} to fix" if node["rules"] else "")
-        parts.append(f'<g><title>{esc(tip)}</title><rect x="{x}" y="{y}" width="{bw}" height="{bh}" rx="4" fill="#fff" '
+        stack = ""
+        if node.get("members"):
+            tip = ", ".join(node["members"][:40]) + (f" and {len(node['members']) - 40} more" if len(node["members"]) > 40 else "")
+            subtitle = f"same links, {node['fixing']} to fix" if node["fixing"] else "same links"
+            stack = "".join(f'<rect x="{x + o}" y="{y - o}" width="{bw}" height="{bh}" rx="4" fill="#fff" stroke="{colour}" '
+                            f'stroke-width="1"/>' for o in (6, 3))
+        parts.append(f'<g><title>{esc(tip)}</title>{stack}<rect x="{x}" y="{y}" width="{bw}" height="{bh}" rx="4" fill="#fff" '
                      f'stroke="{colour}"{border}/>'
                      f'<rect x="{x}" y="{y}" width="5" height="{bh}" rx="2" fill="{stripe}"/>'
                      f'<text x="{x + 12}" y="{y + 16}" font-size="12.5" font-family="Segoe UI,system-ui,sans-serif" fill="#14212b">'
@@ -740,6 +836,31 @@ def flow(group):
                      f'font-family="Segoe UI,system-ui,sans-serif" fill="#596872">{esc(subtitle)}</text></g>')
     return f'<div class="flow"><svg width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" ' \
            f'aria-label="How the resources of {esc(group["name"])} connect">{"".join(parts)}</svg></div>'
+
+
+def fold(nodes, edges, least=3):
+    """Boxes of one type with exactly the same links, such as 18 queues sending to one dead-letter queue, become one
+    stacked box: drawn one by one they make a drawing too tall to read, or too big to draw at all."""
+    alike = {}
+    for n in sorted(nodes, key=lambda n: (nodes[n]["name"], n)):
+        ins = frozenset((s, k) for s, d, k in edges if d == n)
+        outs = frozenset((d, k) for s, d, k in edges if s == n)
+        if ins or outs:  # boxes with no links are alike only in having none
+            alike.setdefault((nodes[n]["type"], ins, outs), []).append(n)
+    nodes, into = dict(nodes), {}
+    rank = {t: i for i, t in enumerate(ORDER)}
+    for (kind, _, _), members in alike.items():
+        if len(members) < least:
+            continue
+        tiers = [nodes[n]["tier"] for n in members if nodes[n]["tier"] is not None]
+        box = {"arn": members[0], "name": plural(len(members), TYPE_NAMES.get(kind, kind)), "type": kind,
+               "tier": min(tiers, key=rank.get) if tiers else None, "rules": [],
+               "members": [nodes[n]["name"] for n in members], "fixing": sum(1 for n in members if nodes[n]["rules"])}
+        for n in members:
+            into[n] = members[0]
+            del nodes[n]
+        nodes[members[0]] = box
+    return nodes, sorted({(into.get(s, s), into.get(d, d), k) for s, d, k in edges})
 
 
 def link_label(kind):
@@ -792,9 +913,10 @@ def first_step(group):
     if not first:
         return '<p class="small">Nothing to fix here.</p>'
     title = ACTIONS.get(first["rule"], first["title"])
-    return (f'<div class="first-step"><p><b>Start with:</b> {esc(title)} on <a href="#f-{esc(anchor(first["rule"] + first["arn"]))}">'
-            f'{esc(first["name"])}</a>: {esc(first["detail"])}.</p>'
-            f'<code>{esc(first["repro"])}</code> <button class="btn cmd" type="button">Copy</button>'
+    return (f'<div class="first-step" data-finding="{esc(first["rule"] + " " + first["arn"])}"><p><b>Start with:</b> '
+            f'{esc(title)} on <a href="#f-{esc(anchor(first["rule"] + first["arn"]))}">{esc(first["name"])}</a>: '
+            f'{esc(first["detail"])}.</p>'
+            f'<code>{esc(first["repro"])}</code> <button class="btn cmd" type="button">Copy</button>{RUN_CHECK}'
             f'<div class="why">Shows the problem; read-only.</div></div>')
 
 
@@ -1063,8 +1185,10 @@ def action_section(rule, items, open_=False):
         caution = f'<div class="warn">{plural(len(in_stack), "resource is", "resources are")} in a CloudFormation stack: fix it in the template.</div>'
 
     def row(f):
+        # folded: the long change commands made every row 6 to 8 lines; the read-only check stays in view
         change = (f'<div class="cmdline small">Change: in stack {esc(f["stack"])}, edit the template.</div>' if f["stack"] else
-                  command(change_label(f["rule"]), f["fix_command"]) if f["fix_command"] else "")
+                  f'<details class="change"><summary class="small">{change_label(f["rule"])} command</summary>'
+                  f'{command("", f["fix_command"])}</details>' if f["fix_command"] else "")
         return (f'<tr><td class="name">{dot(f["tier"])}<a href="#f-{esc(anchor(f["rule"] + f["arn"]))}">{esc(f["name"])}</a>'
                 f'<div class="why">{esc(f["detail"])}</div>{sparkline(f.get("series"))}</td>'
                 f'<td>{esc(f["workload"]) or "<span class=small>none</span>"}</td><td>{esc(f["owner"])}</td>'
@@ -1078,7 +1202,7 @@ def action_section(rule, items, open_=False):
 <div class="steps"><div class="step"><h4>Check (read-only)</h4><p>Confirm it on {esc(first['name'])} before changing anything.</p>
 {command("", first["repro"], True)}</div>
 <div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div></div>
-<table><thead><tr><th>Resource</th><th>Workload</th><th>Likely owner</th><th>Commands</th></tr></thead>
+<table><thead><tr><th>Resource</th><th>Workload</th><th>Likely owner</th><th style="width:50%">Commands</th></tr></thead>
 <tbody{paged(PAGE['resources'], len(items))}>{"".join(row(f) for f in items)}</tbody></table></div></details>"""
 
 
@@ -1146,17 +1270,22 @@ def monitoring_panel(rows):
         body = '<p class="none">No live function, queue, service, load balancer, rule or contact center in this review.</p>'
     else:
         _, done, better = grade_text(rows)
+        gapped = [kind for kind, _, _, gap, _ in hygiene(rows)[1] if gap]  # grade_text's order: one per better
         body = (f'<h3>Hygiene rating</h3>{grade_bar(rows)}<p class="small">'
                 + "; ".join(f"<b>{esc(g)}</b>: {esc(why)}" for g, (_, why) in GRADES.items()) + '.</p>'
                 '<div class="cols"><div><h3>Done well</h3><ul class="links">'
                 + ("".join(f"<li>{esc(x[:1].upper() + x[1:])}</li>" for x in done) or '<li class="none">Nothing yet.</li>')
-                + '</ul></div><div><h3>Can be better</h3><ul class="links">'
-                + ("".join(f"<li>{esc(x[:1].upper() + x[1:])}</li>" for x in better) or '<li class="none">Nothing.</li>')
-                + '</ul></div></div>')
+                + '</ul></div><div><h3>Can be better</h3><div class="chips" style="margin-top:6px">'
+                + ("".join(f'<a class="chip" href="#m-{kind}">{esc(x[:1].upper() + x[1:])}</a>' for kind, x in zip(gapped, better))
+                   or '<p class="none">Nothing.</p>')
+                + '</div></div></div>')
         for kind in TYPE_PLURALS:
-            mine = [r for r in rows if r["type"] == kind]
+            mine = sorted((r for r in rows if r["type"] == kind), key=lambda r: list(GRADES).index(r["grade"])
+                          if r.get("grade") in GRADES else len(GRADES))
             if not mine:
                 continue
+            shown = [i for i in range(len(mine[0]["cells"])) if any(r["cells"][i][1] != "n/a" for r in mine)]
+            mine = [{**r, "cells": [r["cells"][i] for i in shown]} for r in mine]
             titles = [c[0] for c in mine[0]["cells"]]
             gaps = ", ".join(f"{lower(title)} missing on {sum(1 for r in mine if r['cells'][i][1] == 'gap')}"
                              for i, title in enumerate(titles) if any(r["cells"][i][1] == "gap" for r in mine))
@@ -1166,7 +1295,7 @@ def monitoring_panel(rows):
                 inner = f'<a href="#f-{esc(anchor(c[2].replace(" ", "", 1)))}">{text}</a>' if c[2] else text
                 return f'<td class="cell {c[1].replace("/", "")}">{inner}</td>'
 
-            body += (f'<h3 style="margin-top:22px">{TYPE_PLURALS[kind]} ({len(mine)})</h3>'
+            body += (f'<h3 id="m-{kind}" style="margin-top:22px">{TYPE_PLURALS[kind]} ({len(mine)})</h3>'
                      f'<p class="small">{esc(gaps[:1].upper() + gaps[1:]) + "." if gaps else "Nothing missing."}</p>'
                      '<table><thead><tr><th>Resource</th><th>Rating</th>' + "".join(f"<th>{esc(t)}</th>" for t in titles)
                      + '<th>Alert reaches someone</th></tr></thead>'
@@ -1473,7 +1602,7 @@ def finding_row(f, today, report=None):
  <input class="until" type="date" aria-label="date for {esc(f['name'])}" min="{esc(today)}">
  <input class="note" aria-label="note for {esc(f['name'])}" placeholder="why, ticket">
 </div>"""
-    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}">
+    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}" data-owner="{esc(f['owner'])}">
 <summary>{dot(f['tier'])}<b>{esc(f['title'])}</b><span class="name">{esc(f['name'])}</span><span class="small">{last_failure(f, today)}</span><span>{esc(f['owner'])}</span>{state}</summary>
 <div class="row-body"><div><p>{esc(f['detail'])}</p><p class="why">{esc(f['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>{expired}
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
@@ -1485,6 +1614,14 @@ def findings_panel(open_, today, report):
     type_options = "".join(f'<option value="{esc(t)}">{esc(TYPE_NAMES.get(t, t))}</option>' for t in types)
     rank = {t: i for i, t in enumerate(ORDER)}
     rows = "".join(finding_row(f, today, report) for f in sorted(open_, key=lambda f: rank[f["tier"]]))
+
+    def options(counts):  # most findings first: the big groups are the ones worth deciding together
+        return "".join(f'<option value="{esc(value)}">{esc(label)} ({n})</option>'
+                       for (value, label), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][1])))
+    kinds, owners = {}, {}
+    for f in open_:
+        kinds[f["rule"], f["title"]] = kinds.get((f["rule"], f["title"]), 0) + 1
+        owners[f["owner"], f["owner"]] = owners.get((f["owner"], f["owner"]), 0) + 1
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
@@ -1492,8 +1629,18 @@ draft in this page until you copy the baseline and save it as baseline.json next
 <div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
 <select id="tier" aria-label="Filter by harm"><option value="">Any harm</option>{tier_options}</select>
 <select id="type" aria-label="Filter by type"><option value="">Any type</option>{type_options}</select>
+<select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
+<select id="owner" aria-label="Filter by owner"><option value="">Any owner</option>{options(owners)}</select>
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
 <button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="status small"></span></div>
+<div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
+<input id="bulk-owner" placeholder="owner" aria-label="Owner for the findings shown">
+<button class="btn" type="button" id="bulk-set-owner">Set owner where empty</button>
+<span>accept until <input id="bulk-until" type="date" min="{esc(today)}" aria-label="Accept the risk until"></span>
+<input id="bulk-note" placeholder="why, ticket" aria-label="Why the risk is accepted">
+<button class="btn" type="button" id="bulk-accept">Accept risk</button> <span class="small" id="bulk-status" aria-live="polite"></span>
+<p class="small">Fills drafts in every row the filters show, on all pages. A row that already has a decision keeps it,
+and a row with no owner is skipped. Nothing is saved until you copy the baseline.</p></div>
 <div class="rows"><div class="rowhead" aria-hidden="true"><span></span><span></span><span>Finding</span><span>Resource</span>
 <span>Last failure</span><span>Likely owner</span><span>Decision</span></div>
 <div id="rows"{paged(PAGE['findings'], len(open_))}>{rows}</div></div>
@@ -1596,9 +1743,12 @@ def page(report):
     counts = {t: sum(1 for f in open_ if f["tier"] == t) for t in ORDER}
     todo = actions(open_)
     security = report["security"]
-    gaps = sum(1 for r in report.get("monitoring", []) if any(c[1] == "gap" for c in r["cells"]))
-    tabs = [("start", "Start here", ""), ("todo", "To do", len(todo)), ("monitoring", "Monitoring", gaps), ("workloads", "Workloads",
-             sum(1 for g in report["workloads"] if g["name"] != ALONE)), ("cost", "Cost", ""),
+    live = report.get("monitoring", [])
+    gaps = sum(1 for r in live if any(c[1] == "gap" for c in r["cells"]))
+    idle = sum(f.get("monthly") or 0 for f in open_)
+    tabs = [("start", "Start here", ""), ("todo", "To do", len(todo)),
+            ("monitoring", "Monitoring", f"{gaps} / {len(live)}" if live else 0), ("workloads", "Workloads",
+             sum(1 for g in report["workloads"] if g["name"] != ALONE)), ("cost", "Cost", f"~${idle:,.0f}/mo" if idle else ""),
             ("security", "Security", len(security["findings"]) if security["status"] == "ok" else "not imported"),
             ("findings", "All findings", len(open_)), ("blind", "Can't see", len(report["coverage"])), ("decisions", "Decisions", "")]
     nav = "".join(f'<button type="button" role="tab" id="tab-{key}" data-panel="{key}" aria-controls="{key}">{esc(label)}'
@@ -1613,8 +1763,8 @@ def page(report):
 <p class="where">Account {esc(report['account'])} · {esc(report['region'])} · read {esc(today)} as {esc(caller_kind(report['caller']))} ·
 {plural(sum(report['resources'].values()), 'resource')} · failures checked over {report['window_days']} days.
 Contains account details: keep this file private.</p>{scope_line(report)}
-{summary_table(open_, report, counts)}{triage_bar(counts)}
-<nav class="tabs" role="tablist" aria-label="Report sections">{nav}</nav></div></header>
+{summary_table(open_, report, counts)}{triage_bar(counts)}</div></header>
+<div class="tabbar"><div class="wrap"><nav class="tabs" role="tablist" aria-label="Report sections">{nav}</nav></div></div>
 <main class="wrap"><textarea id="out" aria-label="Copied text"></textarea>
 {overview(open_, report, todo, report['workloads'])}
 {todo_panel(todo, report)}
