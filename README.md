@@ -96,3 +96,4 @@ The suite needs Terraform, TFLint 0.65.0 and Checkov 3.4.3 on PATH, and network 
 
 - DynamoDB modeling patterns: [Alex DeBrie](https://www.alexdebrie.com/), author of [The DynamoDB Book](https://www.dynamodbbook.com/)
 - Serverless and Lambda patterns: [Yan Cui (theburningmonk)](https://theburningmonk.com/)
+- The account review report's Agent panel (point at text or a finding, send it to the agent, which long-polls for the owner's message and replies in the page): [lavish-axi](https://github.com/kunchenguid/lavish-axi) by [kunchenguid](https://github.com/kunchenguid)
