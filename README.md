@@ -2,7 +2,7 @@
 
 Use Claude Code and Codex to create AWS projects from tested Terraform templates, enforce infrastructure standards in CI, and find operational failures in live AWS accounts.
 
-[Try the offline demo](#try-it-without-an-aws-account) ? [Ask the agent](#serve-the-report-and-ask-the-agent) ? [See the account review](#account-review-screenshots) ? [Browse all skills](#skills)
+[Try the offline demo](#try-it-without-an-aws-account) · [Ask the agent](#serve-the-report-and-ask-the-agent) · [See the account review](#account-review-screenshots) · [Browse all skills](#skills)
 
 ## Install
 
@@ -45,7 +45,7 @@ Open the HTML file directly to explore it on your own. Serve it locally to ask C
 
 > Use the aws-account-review skill to render the bundled client_shaped snapshot with its example notes in a temporary directory. Start the report with serve.py, give me the local URL, and listen for questions with poll. Reply in the Agent panel and resume polling after each reply. Use only the snapshot. Do not call AWS.
 
-Open the full URL the agent prints. In **Start here**, find the EventBridge recommendation, click **Ask why**, enter ?Do the 39 failed deliveries prove that the Lambda permission is missing??, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
+Open the full URL the agent prints. In **Start here**, find the EventBridge recommendation, click **Ask why**, enter “Do the 39 failed deliveries prove that the Lambda permission is missing?”, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
 
 ![Synthetic report with an Agent reply explaining why failed deliveries alone cannot prove a permission issue](docs/screenshots/account-review/08-agent.png)
 
@@ -59,7 +59,7 @@ python3 skills/aws-account-review/scripts/serve.py start /tmp/restricted.html
 
 Keep that terminal open. The server listens on `127.0.0.1` and prints a private URL containing an access token. Keep the URL and the conversation file beside the report private. Stop the server with **Ctrl+C**.
 
-**If the panel says ?not listening?**, ask your coding agent to poll the same report path. The server queues messages until the agent reads them. It does not start a model.
+**If the panel says “not listening”**, ask your coding agent to poll the same report path. The server queues messages until the agent reads them. It does not start a model.
 
 <details>
 <summary>How the agent reads and replies to a message</summary>
