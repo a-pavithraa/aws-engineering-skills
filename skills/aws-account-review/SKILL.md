@@ -1,6 +1,6 @@
 ---
 name: aws-account-review
-description: "Use when asked for an offline demo or a read-only AWS account review. Check Lambda functions, APIs, Step Functions, ECS services, queues, load balancers, EventBridge rules, Connect, logs, buckets and EC2 leftovers for missing alarms, dead-letter queues, retention, lifecycle, deprecated runtimes, failures, waste, and resources nobody uses or owns. Writes a ranked HTML report with owners, cost, a baseline and, given Prowler output, security. Not for Terraform code (use aws-iac-team-harness)."
+description: "Use when asked for a read-only AWS account review or an offline demo of that review. Check Lambda functions, APIs, Step Functions, ECS services, queues, load balancers, EventBridge rules, Connect, logs, buckets and EC2 leftovers for missing alarms, dead-letter queues, retention, lifecycle, deprecated runtimes, failures, waste, and resources nobody uses or owns. Writes a ranked HTML report with owners, cost, a baseline and, given Prowler output, security. Not for Terraform code (use aws-iac-team-harness)."
 ---
 
 # AWS account review
