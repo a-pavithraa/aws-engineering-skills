@@ -1,6 +1,8 @@
 """Baseline tests. The unit tests need nothing installed; IntegrationTest needs terraform,
 tflint, checkov and network, like test_checks.py."""
 
+import contextlib
+import io
 import json
 import shutil
 import subprocess
@@ -122,6 +124,85 @@ class ApplyBaselineTest(unittest.TestCase):
         [result], _ = baseline.apply([unverified], [entry("CKV_AWS_66", "x")], TODAY)
 
         self.assertEqual("UNVERIFIED", result.status)
+
+    def test_checking_one_root_says_nothing_about_another(self):
+        passing_a = check.CheckResult("checkov", "a [dev]", "PASS", "40 passed")
+
+        _, retired = baseline.apply([passing_a], [entry("CKV_AWS_66", "x", root="a [dev]"),
+                                                  entry("CKV_AWS_66", "y", root="b [dev]")], TODAY)
+
+        self.assertEqual(["CKV_AWS_66 a [dev] x"], retired)
+
+    def test_no_roots_retires_nothing(self):
+        no_roots = check.CheckResult("roots", ".", "UNVERIFIED", "no Terraform files found")
+
+        _, retired = baseline.apply([no_roots], [entry("CKV_AWS_66", "x")], TODAY)
+
+        self.assertEqual([], retired)
+
+    def test_scanning_dev_says_nothing_about_prod(self):
+        passing_dev = check.CheckResult("checkov", "infra [dev]", "PASS", "40 passed")
+        tflint = check.CheckResult("tflint", "infra", "PASS")
+
+        _, retired = baseline.apply([passing_dev, tflint], [entry("CKV_AWS_66", "x", root="infra [dev]"),
+                                                           entry("CKV_AWS_66", "y", root="infra [prod]"),
+                                                           entry("aws_lambda_function_invalid_runtime", "z", root="infra")],
+                                    TODAY)
+
+        self.assertEqual(["CKV_AWS_66 infra [dev] x", "aws_lambda_function_invalid_runtime infra z"], retired)
+
+    def test_a_passing_unrelated_tool_does_not_verify_a_root_whose_linter_failed_to_run(self):
+        fmt = check.CheckResult("fmt", "infra", "PASS")
+        tflint = check.CheckResult("tflint", "infra", "UNVERIFIED", "tflint not found")
+
+        _, retired = baseline.apply([fmt, tflint], [entry("aws_lambda_function_invalid_runtime", "z", root="infra")], TODAY)
+
+        self.assertEqual([], retired)
+
+    def test_app_tests_on_a_skipped_terraform_root_of_the_same_name_verify_nothing(self):
+        app_tests = check.CheckResult("app-tests", "app", "PASS", "12 passed")
+
+        _, retired = baseline.apply([app_tests], [entry("aws_lambda_function_invalid_runtime", "z", root="app")], TODAY)
+
+        self.assertEqual([], retired)
+
+    def test_entries_for_roots_no_scanner_saw_are_reported_as_orphans(self):
+        dev = check.CheckResult("checkov", "infra [dev]", "PASS", "40 passed")
+        tflint = check.CheckResult("tflint", "infra", "PASS")
+        fmt = check.CheckResult("fmt", "legacy", "PASS")  # not a scanner: does not make legacy "seen"
+        kept = entry("CKV_AWS_66", "x", root="infra [dev]")
+        removed_env = entry("CKV_AWS_66", "y", root="infra [prod]")
+        removed_root = entry("aws_lambda_function_invalid_runtime", "z", root="legacy")
+
+        orphans = baseline.orphaned([dev, tflint, fmt], [kept, removed_env, removed_root])
+
+        self.assertEqual([removed_env, removed_root], orphans)
+        self.assertEqual([], baseline.apply([dev, tflint, fmt], [removed_env, removed_root], TODAY)[1])
+
+    def test_null_fields_are_missing_not_the_word_none(self):
+        for key in ("owner", "root", "resource", "expires"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(baseline.BaselineError, f"lacks .*{key}"):
+                    baseline.validate([{**entry("CKV_AWS_66", "x"), key: None}])
+        with self.assertRaises(baseline.BaselineError):
+            baseline.validate(["not an entry"])
+
+
+class PruneTest(unittest.TestCase):
+    def test_empty_checkout_leaves_the_baseline_unchanged(self):
+        project = Path(tempfile.mkdtemp(prefix="prune-"))
+        self.addCleanup(shutil.rmtree, project, True)
+        path = project / baseline.BASELINE
+        path.parent.mkdir(parents=True)
+        before = json.dumps({"findings": [entry("CKV_AWS_66", "aws_cloudwatch_log_group.old")]}, indent=2) + "\n"
+        path.write_text(before, encoding="utf-8", newline="\n")
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code = baseline.main(["prune", str(project)])
+
+        self.assertEqual(2, code)
+        self.assertIn("no Terraform files found", stderr.getvalue())
+        self.assertEqual(before, path.read_text(encoding="utf-8"))
 
 
 class EnvironmentLabelTest(unittest.TestCase):

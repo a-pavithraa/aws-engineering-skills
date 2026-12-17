@@ -335,6 +335,39 @@ class ScopeTest(unittest.TestCase):
             self.assertIn("Scoped to tag Project=arv-desk", (Path(tmp) / "teams-arv-desk.md").read_text(encoding="utf-8"))
             self.assertIn('href="teams-arv-desk.html"', index.read_text(encoding="utf-8"))
 
+    def test_by_tag_refuses_single_report_options_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = Path(tmp) / "teams.html"
+            for extra in (["--scope", "tag:Project=does-not-exist"], ["--json", str(Path(tmp) / "f.json")],
+                          ["--summary", str(Path(tmp) / "s.md")], ["--evidence", str(Path(tmp) / "e.json")]):
+                with self.subTest(extra=extra[0]), self.assertRaises(SystemExit) as raised, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    review.main([str(FIXTURE / "snapshots" / "admin.json"), "--by-tag", "Project", "--html", str(index)] + extra)
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn(extra[0], stderr.getvalue())
+            self.assertEqual([], list(Path(tmp).iterdir()))
+
+    def test_a_missing_or_malformed_baseline_is_refused_not_treated_as_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "report.html"
+            malformed = Path(tmp) / "malformed.json"
+            malformed.write_text("[]", encoding="utf-8")
+            notes_file = Path(tmp) / "notes.json"
+            notes_file.write_text('{"decisions": []}', encoding="utf-8")
+            for path in (Path(tmp) / "typo.json", Path(tmp), malformed, notes_file):
+                with self.subTest(path=path.name), self.assertRaises(SystemExit) as raised, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    review.main([str(FIXTURE / "snapshots" / "admin.json"), "--html", str(html), "--baseline", str(path)])
+                self.assertEqual(2, raised.exception.code)
+                self.assertIn("--baseline", stderr.getvalue())
+            self.assertFalse(html.exists())
+            empty = Path(tmp) / "empty.json"
+            empty.write_text('{"findings": []}', encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(0, review.main([str(FIXTURE / "snapshots" / "admin.json"), "--html", str(html),
+                                                 "--baseline", str(empty)]))
+            self.assertIn("from 0 decision(s) loaded (0 expired, 0 finding(s) gone, 0 not checkable)", stdout.getvalue())
+
     def test_denied_calls_become_the_access_to_ask_for(self):
         self.assertEqual("elasticloadbalancing:DescribeTargetHealth", review.iam_action("elbv2", "describe_target_health"))
         self.assertEqual("tag:GetResources", review.iam_action("resourcegroupstaggingapi", "get_resources"))
@@ -898,11 +931,29 @@ class BriefTest(unittest.TestCase):
         rule, _, arn = html.unescape(finding).partition(" ")
         self.assertIn((rule, arn), serve.findings_in(page))  # the conclusion's evidence, so the agent starts there
 
+    def test_fixture_briefs_link_every_decision_to_its_findings(self):
+        for name in ("admin", "client_shaped"):
+            with self.subTest(name=name):
+                brief = json.loads((FIXTURE / "notes" / f"{name}.json").read_text(encoding="utf-8"))
+                report = review.build(snapshot(name), brief=brief)
+                page = render.page(report)
+                self.assertEqual(3, page.count('<div class="concl"'))
+                for decision in brief["decisions"]:
+                    for cite in decision["cites"]:
+                        self.assertIn(f'id="f-{html.escape(render.anchor(cite.replace(" ", "", 1)))}"', page)
+                    self.assertIn(f'<span class="k">Done when</span>{html.escape(decision["verify"])}', page)
+                self.assertIn('<span class="k">If</span>The queue is empty: reconcile the original three anyway.', page)
+                self.assertEqual([f["tier"] for f in review.build(snapshot(name))["findings"]],
+                                 [f["tier"] for f in report["findings"]])
+
     def test_bad_decisions_are_refused(self):
         plain = review.build(snapshot("admin"))
         for change in ({"cites": ["IDLE arn:aws:lambda:us-west-2:111122223333:function:none"]},
                        {"check": "aws sqs purge-queue --queue-url x"},
-                       {"check": "aws sqs list-queues; rm -rf ~"}):
+                       {"check": "aws sqs list-queues; rm -rf ~"},
+                       {"extra": "field"}, {"branches": [{"if": "x"}]}, {"branches": ["x"]},
+                       {"branches": [{"if": "x", "then": "y"}] * 4}, {"branches": [{"if": "x", "then": "y" * 301}]},
+                       {"verify": "x" * 401}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 review.build(snapshot("admin"), brief=self.brief(plain, **change))
         four = self.brief(plain)
@@ -958,6 +1009,33 @@ class NotesTest(unittest.TestCase):
             with self.subTest(change=str(change)[:60]):
                 with self.assertRaises(ValueError):
                     review.build(snapshot("admin"), notes=[self.note(plain, **change)])
+
+    def test_a_note_must_cite_a_finding_in_its_own_workload(self):
+        plain = review.build(snapshot("admin"))
+        orders = plain["workloads"][0]["name"]
+        elsewhere = [f["id"] for f in plain["findings"] if f["workload"] and f["workload"] != orders][:1]
+        own = [f["id"] for f in plain["findings"] if f["workload"] == orders][:1]
+        self.assertTrue(elsewhere and own)
+
+        with self.assertRaisesRegex(ValueError, "cites no finding in that workload"):
+            review.build(snapshot("admin"), notes=[self.note(plain, cites=elsewhere)])
+        report = review.build(snapshot("admin"), notes=[self.note(plain, cites=own + elsewhere)])
+        self.assertEqual(1, len(report["workloads"][0]["analysis"]))
+
+    def test_a_shared_resource_linked_to_the_workload_is_evidence_for_it(self):
+        plain = review.build(snapshot("admin"))
+        orders = plain["workloads"][0]
+        shared = next(f for f in plain["findings"] if f["name"] == "arv-idle-queue")  # in no workload
+        self.assertEqual("", shared["workload"])
+        note = self.note(plain, cites=[shared["id"]])
+        feeds = [(shared["arn"], orders["resources"][0]["arn"], "triggers")]
+        alarms = [(shared["arn"], orders["resources"][0]["arn"], "alarm action")]
+
+        [accepted] = review.load_notes([note], plain["findings"], plain["workloads"], feeds)
+        self.assertEqual(orders["name"], accepted["workload"])
+        for edges in ([], alarms):
+            with self.subTest(edges=edges), self.assertRaisesRegex(ValueError, "no finding in that workload or linked to it"):
+                review.load_notes([note], plain["findings"], plain["workloads"], edges)
 
 
 class CostTest(unittest.TestCase):
@@ -1067,6 +1145,36 @@ class BaselineTest(unittest.TestCase):
         finding = review.build(snapshot("admin"))["findings"][0]
         with self.assertRaises(ValueError):
             review.build(snapshot("admin"), [{**self.entry(finding, "2027-01-01"), "owner": ""}])
+
+    def test_decisions_keep_their_status_when_nothing_fails_or_nothing_is_readable(self):
+        finding = review.build(snapshot("admin"))["findings"][0]
+        gone = {**self.entry(finding, "2027-01-01"), "id": "IDLE",
+                "resource": "arn:aws:lambda:us-west-2:111122223333:function:deleted"}
+        denied = snapshot("admin")
+        for call in denied["calls"]:
+            call.update(status="denied", code="AccessDenied", pages=[])
+
+        clean = review.build(snapshot("admin"), [gone])
+        blind = review.build(denied, [gone])
+
+        self.assertEqual([f"IDLE 111122223333:us-west-2 {gone['resource']}"], clean["retired"])
+        self.assertEqual([], blind["retired"])
+        self.assertEqual([f"IDLE 111122223333:us-west-2 {gone['resource']}"], blind["unverified_decisions"])
+
+    def test_a_decision_the_review_lost_sight_of_is_unverified_not_retired(self):
+        plain = review.build(snapshot("admin"))
+        dead = next(f for f in plain["findings"] if f["name"] == "arv-dead-topic" and f["rule"] == "LAMBDA_NOT_OBSERVED")
+        tagless = next(f for f in review.build(snapshot("admin"), scope="tag:Project=arv-desk")["findings"]
+                       if f["rule"] == "TAG_MISSING")
+        entries = [self.entry(dead, "2027-01-01"), self.entry(tagless, "2027-01-01")]
+
+        no_sns = review.build(deny(snapshot("admin"), "sns", "list_subscriptions_by_topic"), entries)
+        unscoped = review.build(snapshot("admin"), entries)
+
+        self.assertEqual([], no_sns["retired"])
+        self.assertIn(f"LAMBDA_NOT_OBSERVED 111122223333:us-west-2 {dead['arn']}", no_sns["unverified_decisions"])
+        self.assertEqual([], unscoped["retired"])
+        self.assertEqual([], unscoped["unverified_decisions"])  # not evaluated at all: neither gone nor unverifiable
 
 
 class ReportAccuracyTest(unittest.TestCase):

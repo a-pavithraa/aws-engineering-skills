@@ -1,0 +1,64 @@
+{
+  "decisions": [
+    {
+      "title": "Reconcile the arv-orders messages before anyone replays them",
+      "observed": "arv-orders-dlq held 3 messages on 5 Dec 2026, the snapshot day. arv-worker, which consumes arv-orders, recorded 18 errors in 18 invocations from 3 to 5 Dec. Neither arv-orders nor its DLQ has an alarm; arv-worker's error alarm notifies arv-alerts.",
+      "matters": "Each message is probably an order that was not processed. Waiting delays those orders; replaying one that partly completed may do the work twice.",
+      "unknown": "Which orders the messages are, whether any completed before failing, and whether one cause explains all 18 errors.",
+      "check": "aws sqs get-queue-attributes --region us-west-2 --queue-url https://sqs.us-west-2.amazonaws.com/111122223333/arv-orders-dlq --attribute-names ApproximateNumberOfMessages",
+      "branches": [
+        {"if": "Messages remain", "then": "the orders owner matches each one against completion records and confirms whether repeating it is safe. Replay stays pending until they decide."},
+        {"if": "The queue is empty", "then": "reconcile the original three anyway. They may have expired or been removed, which is not recovery."}
+      ],
+      "verify": "All three messages are accounted for, arv-worker succeeds on fresh orders, and an alarm on arv-orders-dlq is shown to reach a responder.",
+      "cites": [
+        "DLQ_HAS_MESSAGES arn:aws:sqs:us-west-2:111122223333:arv-orders-dlq",
+        "DLQ_NOT_OBSERVED arn:aws:sqs:us-west-2:111122223333:arv-orders-dlq",
+        "SQS_NOT_OBSERVED arn:aws:sqs:us-west-2:111122223333:arv-orders",
+        "LAMBDA_ERRORS arn:aws:lambda:us-west-2:111122223333:function:arv-worker"
+      ],
+      "author": "claude-opus-5-5"
+    },
+    {
+      "title": "Find out why arv-failing fails every invocation before changing its retries",
+      "observed": "arv-failing recorded 44 errors in 44 invocations from 3 to 5 Dec 2026, with no alarm. Its arv-stream-src stream mapping retries without limit, with no record age limit and no on-failure destination.",
+      "matters": "If one record fails every time, it can hold back the records behind it on its shard indefinitely, and nobody is alerted.",
+      "unknown": "Whether one record recurs, or different records fail on a shared dependency.",
+      "check": "aws logs filter-log-events --region us-west-2 --log-group-name /aws/lambda/arv-failing --filter-pattern ERROR",
+      "branches": [
+        {"if": "The same record recurs", "then": "check how far the stream is behind and plan a recovery that keeps the record before limiting retries."},
+        {"if": "Different records share an error", "then": "investigate that dependency first; leave the retry settings alone until it is fixed, since a shared error does not show whether they contributed."},
+        {"if": "The logs carry no record identifiers", "then": "keep both explanations open."}
+      ],
+      "verify": "Fresh records process without errors and the stream's iterator age falls.",
+      "cites": [
+        "LAMBDA_ERRORS arn:aws:lambda:us-west-2:111122223333:function:arv-failing",
+        "LAMBDA_NOT_OBSERVED arn:aws:lambda:us-west-2:111122223333:function:arv-failing",
+        "STREAM_NO_FAILURE_HANDLING arn:aws:lambda:us-west-2:111122223333:function:arv-failing"
+      ],
+      "author": "claude-opus-5-5"
+    },
+    {
+      "title": "Find out why arv-events-refused delivers none of its events",
+      "observed": "Rule arv-events-refused failed to deliver 39 of 39 events on 4 and 5 Dec 2026. It has no alarm, and its one target has no dead-letter queue.",
+      "matters": "Undelivered events are dropped with no copy kept, and nobody is alerted.",
+      "unknown": "Why delivery fails. The rule targets arv-good, but arv-good's policy does not list the rule among those allowed to invoke it: a lead to test, not a cause.",
+      "check": "aws lambda get-policy --region us-west-2 --function-name arv-good",
+      "branches": [
+        {"if": "No statement allows the rule", "then": "the owner decides whether the rule should deliver to arv-good. Granting it is a change for their deployment workflow."},
+        {"if": "A statement allows the rule", "then": "compare the rule's target with arv-good's ARN and alias."}
+      ],
+      "verify": "FailedInvocations stays at zero for a day of fresh events, and an alarm on it is shown to reach a responder.",
+      "cites": [
+        "EVENTS_FAILED arn:aws:events:us-west-2:111122223333:rule/arv-events-refused",
+        "EVENTS_NOT_OBSERVED arn:aws:events:us-west-2:111122223333:rule/arv-events-refused",
+        "EVENTS_TARGET_NO_DLQ arn:aws:events:us-west-2:111122223333:rule/arv-events-refused"
+      ],
+      "author": "claude-opus-5-5"
+    }
+  ],
+  "question": {
+    "text": "Which of orders, the arv-stream-src consumer and the arv-events-refused schedule would customers notice failing at 2 a.m., and who answers?",
+    "author": "claude-opus-5-5"
+  }
+}

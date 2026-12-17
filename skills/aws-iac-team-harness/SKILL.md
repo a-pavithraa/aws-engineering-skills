@@ -44,7 +44,7 @@ A person (not the agent) records today's findings:
 python harness/baseline.py record . --owner TEAM --reason "pre-harness, TICKET-1" --expires 2027-05-01
 ```
 
-Each entry tolerates one finding (check ID + root and environment, such as `infra [dev]` + resource): a dev entry never covers the same finding in prod. Entries written before 2026-12-12 name only the root and match nothing: record them again. A new instance of the same rule still fails, as does a new finding that replaces a fixed one. Rules are never disabled. Expired entries stop tolerating. `baseline.py prune` removes entries whose finding is gone. Review `harness/baseline.json` changes like code.
+Each entry tolerates one finding (check ID + root and environment, such as `infra [dev]` + resource): a dev entry never covers the same finding in prod. Entries written before 2026-12-12 name only the root and match nothing: record them again. A new instance of the same rule still fails, as does a new finding that replaces a fixed one. Rules are never disabled. Expired entries stop tolerating. `baseline.py prune` removes entries whose finding is gone from a root it scanned; it refuses an incomplete scan, and it lists (but keeps) entries naming roots or environments the scan did not find, for a person to delete if the root is gone. Review `harness/baseline.json` changes like code.
 
 ## Record a false positive
 
