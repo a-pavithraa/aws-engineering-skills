@@ -2,7 +2,7 @@
 
 Use Claude Code and Codex to create AWS projects from tested Terraform templates, enforce infrastructure standards in CI, and find operational failures in live AWS accounts.
 
-[Try the offline demo](#try-it-without-an-aws-account) ? [See the account review](#account-review-screenshots) ? [Browse all skills](#skills)
+[Try the offline demo](#try-it-without-an-aws-account) ? [Ask the agent](#serve-the-report-and-ask-the-agent) ? [See the account review](#account-review-screenshots) ? [Browse all skills](#skills)
 
 ## Install
 
@@ -36,6 +36,44 @@ python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-revie
 The administrator sees 5 resources failing with nobody alerted; the restricted role sees 4, because API Gateway is denied and `arv-http-api` cannot be read. The restricted summary says so under **Not read** and names the read-only permission that would close the gap. Less access never reads as better news. Each **Start here** card is a decision the agent drafted from the evidence file, with what each result of its check leads to.
 
 Two more things to ask an agent with these skills installed, once it has AWS access: "Review this existing Terraform service without changing it" (the harness checks an isolated copy and says what stayed unverified) and "Create a small HTTP API and stop before deploying" (the template, its unresolved inputs and the local checks, with no deployment).
+
+## Serve the report and ask the agent
+
+Open the HTML file directly to explore it on your own. Serve it locally to ask Claude Code or Codex about a finding and read the reply alongside the evidence.
+
+**Try this prompt in your coding agent from the repository root.**
+
+> Use the aws-account-review skill to render the bundled client_shaped snapshot with its example notes in a temporary directory. Start the report with serve.py, give me the local URL, and listen for questions with poll. Reply in the Agent panel and resume polling after each reply. Use only the snapshot. Do not call AWS.
+
+Open the full URL the agent prints. In **Start here**, find the EventBridge recommendation, click **Ask why**, enter ?Do the 39 failed deliveries prove that the Lambda permission is missing??, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
+
+![Synthetic report with an Agent reply explaining why failed deliveries alone cannot prove a permission issue](docs/screenshots/account-review/08-agent.png)
+
+### Start the server yourself
+
+After [rendering the offline demo](#try-it-without-an-aws-account), run this from the repository root. Substitute your report path if you saved it elsewhere.
+
+```bash
+python3 skills/aws-account-review/scripts/serve.py start /tmp/restricted.html
+```
+
+Keep that terminal open. The server listens on `127.0.0.1` and prints a private URL containing an access token. Keep the URL and the conversation file beside the report private. Stop the server with **Ctrl+C**.
+
+**If the panel says ?not listening?**, ask your coding agent to poll the same report path. The server queues messages until the agent reads them. It does not start a model.
+
+<details>
+<summary>How the agent reads and replies to a message</summary>
+
+Run these in a separate terminal. The first command waits for a message and returns its text, selected items and sequence number. Replace `1` with the returned `seq` and put the plain-text response in `answer.md`.
+
+```bash
+python3 skills/aws-account-review/scripts/serve.py poll /tmp/restricted.html --timeout 120
+python3 skills/aws-account-review/scripts/serve.py reply /tmp/restricted.html --to 1 --file answer.md
+```
+
+Reply to each message, then poll again. In Codex, run the timed poll in the foreground so the agent sees the result. If it times out, start another poll to keep listening.
+
+</details>
 
 ## Account review screenshots
 
