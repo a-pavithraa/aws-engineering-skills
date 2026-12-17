@@ -2,7 +2,7 @@
 
 Use Claude Code and Codex to create AWS projects from tested Terraform templates, enforce infrastructure standards in CI, and find operational failures in live AWS accounts.
 
-[Try the offline demo](#try-it-without-an-aws-account) · [Ask the agent](#serve-the-report-and-ask-the-agent) · [See the account review](#account-review-screenshots) · [Browse all skills](#skills)
+[Try the offline demo](#try-it-without-an-aws-account) · [Ask the agent](#serve-the-report-and-ask-the-agent) · [See the account review](#account-review-screenshots) · [See the Terraform harness](#aws-iac-team-harness) · [Browse all skills](#skills)
 
 ## Install
 
@@ -142,6 +142,16 @@ Creates a new AWS application from a tested Copier template. Each template has a
 The skill renders only runtime profiles that pass the gate in `scripts/profiles.py`. `scripts/render.py` refuses an existing directory, except `ecs-web` with `--infra-only`, which adds `infra/`, the runbook and the probe to an existing containerised app and refuses to overwrite any of them. Unit-tested only; no sandbox run yet. `scripts/check_new_project.py` checks the result.
 
 ### `aws-iac-team-harness`
+
+The harness gives developers and coding agents the same Terraform checks to run locally and in CI. In this example, a one-line change leaves the SNS topic encrypted but prevents CloudWatch from using the key. Terraform validation and all nine mocked Terraform tests pass. The harness catches the problem before deployment.
+
+![Seven checks before and after restoring the alarm topic key. Only Checkov fails before the fix.](docs/examples/team-harness/comparison.png)
+
+[Run the example](docs/examples/team-harness/README.md) · [Inspect the failure](docs/examples/team-harness/before.json) · [Check the fix](docs/examples/team-harness/after.json) · [See a plan that replaces an orders table](docs/examples/team-harness/plan.md)
+
+**Try it on an existing service** by asking your agent for a read-only review.
+
+> Use aws-iac-team-harness to review a temporary copy of this Terraform service. Show me the highest-priority finding, the affected environment and the smallest fix. Tell me which checks could not run. Leave my checkout and AWS account unchanged.
 
 Installs checks into a Terraform repository with `scripts/apply_harness.py`. A rerun updates only the files that nobody edited.
 

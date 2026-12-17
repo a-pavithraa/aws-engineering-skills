@@ -1,0 +1,71 @@
+{
+  "status": "PASS",
+  "seconds": 75.37,
+  "baseline_retired": [],
+  "summary": "harness check: PASS (pass 7, fail 0, unverified 0)",
+  "checks": [
+    {
+      "id": "app-tests",
+      "root": "app",
+      "status": "PASS",
+      "detail": "Ran 3 tests in 0.002s\n\nOK",
+      "fix": "",
+      "findings": [],
+      "seconds": 0.29
+    },
+    {
+      "id": "fmt",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 0.16
+    },
+    {
+      "id": "init",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 9.61
+    },
+    {
+      "id": "validate",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 10.28
+    },
+    {
+      "id": "tflint",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 2.14
+    },
+    {
+      "id": "checkov",
+      "root": "infra [dev]",
+      "status": "PASS",
+      "detail": "55 passed",
+      "fix": "",
+      "findings": [],
+      "seconds": 21.14
+    },
+    {
+      "id": "terraform-test",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "Success! 9 passed, 0 failed.",
+      "fix": "",
+      "findings": [],
+      "seconds": 31.73
+    }
+  ]
+}

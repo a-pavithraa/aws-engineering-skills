@@ -1,0 +1,83 @@
+{
+  "status": "FAIL",
+  "seconds": 79.15,
+  "baseline_retired": [],
+  "summary": "harness check: FAIL (pass 6, fail 1, unverified 0)",
+  "checks": [
+    {
+      "id": "app-tests",
+      "root": "app",
+      "status": "PASS",
+      "detail": "Ran 3 tests in 0.002s\n\nOK",
+      "fix": "",
+      "findings": [],
+      "seconds": 0.22
+    },
+    {
+      "id": "fmt",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 0.29
+    },
+    {
+      "id": "init",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 12.18
+    },
+    {
+      "id": "validate",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 17.12
+    },
+    {
+      "id": "tflint",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "",
+      "fix": "",
+      "findings": [],
+      "seconds": 3.09
+    },
+    {
+      "id": "checkov",
+      "root": "infra [dev]",
+      "status": "FAIL",
+      "detail": "1 finding(s)",
+      "fix": "see each finding's fix",
+      "findings": [
+        {
+          "id": "HARNESS_AWS_3",
+          "name": "Alarm topic encrypted with the AWS managed key alias/aws/sns: CloudWatch cannot use that key, so every alarm notification fails. Use a customer managed aws_kms_key whose policy allows cloudwatch.amazonaws.com kms:Decrypt and kms:GenerateDataKey*",
+          "resource": "aws_sns_topic.alarms",
+          "file": "infra/observability.tf",
+          "lines": [
+            30,
+            33
+          ],
+          "fix": "Alarm topic encrypted with the AWS managed key alias/aws/sns: CloudWatch cannot use that key, so every alarm notification fails. Use a customer managed aws_kms_key whose policy allows cloudwatch.amazonaws.com kms:Decrypt and kms:GenerateDataKey*"
+        }
+      ],
+      "seconds": 0.0
+    },
+    {
+      "id": "terraform-test",
+      "root": "infra",
+      "status": "PASS",
+      "detail": "Success! 9 passed, 0 failed.",
+      "fix": "",
+      "findings": [],
+      "seconds": 20.62
+    }
+  ]
+}
