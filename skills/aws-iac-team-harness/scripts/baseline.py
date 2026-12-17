@@ -48,7 +48,10 @@ def entry_identity(entry):
 
 def validate(entries):
     for entry in entries:
-        missing = [key for key in REQUIRED if not str(entry.get(key, "")).strip()]
+        if not isinstance(entry, dict):
+            raise BaselineError(f"baseline entry is not an object: {entry!r}")
+        # str(None) is "None", so check the type before emptiness: a null owner must not pass for a name.
+        missing = [key for key in REQUIRED if not isinstance(entry.get(key), str) or not entry[key].strip()]
         if missing:
             raise BaselineError(f"baseline entry {entry.get('id')} {entry.get('resource')} lacks {', '.join(missing)}")
         try:
@@ -65,14 +68,24 @@ def load(project: Path):
     return validate(json.loads(path.read_text(encoding="utf-8")).get("findings", []))
 
 
-def apply(results, entries, today: date):
-    """Return results with tolerated findings removed, and the identities of entries nothing matched."""
+SCANNERS = ("checkov", "tflint")  # the checks whose findings a baseline entry can tolerate
+
+
+def apply(results, entries, today: date, scanners=SCANNERS, per_rule=False):
+    """Return results with tolerated findings removed, and the identities of entries nothing matched.
+
+    Only a completed result from one of `scanners` counts as having scanned a root: a passing fmt or app-tests
+    result on the same label says nothing about the linter's findings there. With `per_rule`, result ids are the
+    rules themselves (the account review), and a result covers only the entries of its own rule."""
     by_identity = {entry_identity(e): e for e in entries}
-    matched, unverified_roots = set(), set()
+    matched, scanned, unverified_roots = set(), set(), set()
     applied = []
     for result in results:
         if result.status == "UNVERIFIED":
             unverified_roots.add(base_root(result.root))
+        elif result.id in scanners:
+            # the exact label: "infra [dev]" says nothing about "infra [prod]"
+            scanned.add((result.id if per_rule else None, result.root))
         if not result.findings:
             applied.append(result)
             continue
@@ -94,8 +107,11 @@ def apply(results, entries, today: date):
             applied.append(type(result)(result.id, result.root, "FAIL", detail, result.fix, kept))
         else:
             applied.append(type(result)(result.id, result.root, "PASS", f"{tolerated} baselined", "", []))
+    # Retire only what a completed scan of the entry's own root and environment no longer reports. A root or
+    # environment that was skipped (--changed, --var-file) or unverified says nothing about its entries.
     retired = sorted(key for key, e in by_identity.items()
-                     if key not in matched and base_root(e["root"]) not in unverified_roots)
+                     if key not in matched and (e["id"] if per_rule else None, e["root"]) in scanned
+                     and base_root(e["root"]) not in unverified_roots)
     return applied, retired
 
 
@@ -112,8 +128,10 @@ def current_findings(project: Path):
 
     tools = {tool: check.resolve_tool(tool, None) for tool in ("terraform", "tflint", "checkov")}
     results = check.Checker(project, check.default_harness_dir(project), tools).run_all()
+    # A finding is only "gone" when the tool that reports it completed for its root. An unverified
+    # root, or no roots at all (an empty or partial checkout), means nothing can be retired.
     incomplete = [f"{r.id} {r.root}: {r.detail}" for r in results
-                  if r.status == "UNVERIFIED" and r.id in ("checkov", "tflint")]
+                  if r.status == "UNVERIFIED" and r.id in ("checkov", "tflint", "roots")]
     return results, incomplete
 
 
@@ -139,6 +157,12 @@ def record(project: Path, owner, reason, expires):
     return 0
 
 
+def orphaned(results, entries):
+    """Entries whose root no scanner saw at all: the root or environment file was removed or renamed."""
+    seen = {r.root for r in results if r.id in SCANNERS}
+    return sorted((e for e in entries if e["root"] not in seen), key=entry_identity)
+
+
 def prune(project: Path):
     results, incomplete = current_findings(project)
     if incomplete:
@@ -148,6 +172,13 @@ def prune(project: Path):
     _, retired = apply(results, entries, date.today())
     write(project, [e for e in entries if entry_identity(e) not in set(retired)])
     print(f"removed {len(retired)} entr{'y' if len(retired) == 1 else 'ies'} whose finding is gone")
+    # A full scan found no such root, so these can never be matched or retired. Only a person knows whether the
+    # root was deleted (remove the entries) or is missing from this checkout (keep them).
+    orphans = orphaned(results, entries)
+    if orphans:
+        print(f"kept {len(orphans)} entr{'y' if len(orphans) == 1 else 'ies'} naming roots this scan did not find; "
+              f"if the root is gone, delete them from {BASELINE.as_posix()}:\n  "
+              + "\n  ".join(f"{entry_identity(e)} (owner {e['owner']}, expires {e['expires']})" for e in orphans))
     return 0
 
 

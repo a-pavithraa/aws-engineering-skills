@@ -1086,6 +1086,8 @@ def brief_panel(report, rules):
                          (("observed", "Seen"), ("matters", "Impact"), ("unknown", "Unknown")) if d.get(key))
         check = (f'<p><span class="k">Check</span><code>{esc(d["check"])}</code> <button class="btn cmd" type="button">'
                  f'Copy</button>{RUN_CHECK}</p>' if d.get("check") else "")
+        check += "".join(f'<p><span class="k">If</span>{esc(b["if"])}: {esc(b["then"])}</p>' for b in d.get("branches", []))
+        check += f'<p><span class="k">Done when</span>{esc(d["verify"])}</p>' if d.get("verify") else ""
         items += (f'<div class="concl" data-finding="{esc(d["cites"][0])}"><h3>{esc(d["title"])}</h3>{fields}{check}'
                   f'<p class="by">Evidence: {cites}. <a href="#f-{esc(anchor(d["cites"][0].replace(" ", "", 1)))}">'
                   f'Decide what to do</a>.{ask_why(d["title"] + ". " + d["observed"], d["cites"][0])}</p></div>')

@@ -20,6 +20,21 @@ Without the script, in Claude Code:
 /plugin install aws-infrastructure-skills@aws-serverless-skill
 ```
 
+## Try it without an AWS account
+
+The account review runs offline from a recorded snapshot. Two are bundled: the same sandbox account read as an administrator and as a role with the access a client usually grants. Render both with the agent's example briefs, then read the two summaries side by side:
+
+```bash
+python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-review/snapshots/admin.json \
+    --html /tmp/admin.html --summary /tmp/admin.md --notes tests/fixtures/account-review/notes/admin.json
+python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-review/snapshots/client_shaped.json \
+    --html /tmp/restricted.html --summary /tmp/restricted.md --notes tests/fixtures/account-review/notes/client_shaped.json
+```
+
+The administrator sees 5 resources failing with nobody alerted; the restricted role sees 4, because API Gateway is denied and `arv-http-api` cannot be read. The restricted summary says so under **Not read** and names the read-only permission that would close the gap. Less access never reads as better news. Each **Start here** card is a decision the agent drafted from the evidence file, with what each result of its check leads to.
+
+Two more things to ask an agent with these skills installed, once it has AWS access: "Review this existing Terraform service without changing it" (the harness checks an isolated copy and says what stayed unverified) and "Create a small HTTP API and stop before deploying" (the template, its unresolved inputs and the local checks, with no deployment).
+
 ## Skills
 
 ### `creating-aws-projects`
@@ -54,6 +69,8 @@ Custom Checkov checks exist only where no upstream check covers the requirement:
 ### `aws-account-review`
 
 Reviews a live account read-only, with whatever access the caller has: Lambda, ECS, SQS, load balancers, log groups, S3, and EC2 leftovers (stopped instances, unattached volumes, unused Elastic IPs). `scripts/collect.py` records every API response once (a denied call is recorded, not skipped); `scripts/review.py` ranks findings by harm from that snapshot, offline, and writes one HTML report and a short Markdown summary. No model is needed to produce either: run the two scripts. Tier 1 is live, failing in the last 7 days, and nobody is alerted; tier 5 is idle. The report also shows cost (Cost Explorer with `--cost`, Cost Optimization Hub, what unused resources cost a month) and, given Prowler output, security. Each finding names its owner (tag, stack, AWS-created or CloudTrail creator) and the CLI command that reproduces it, and the report exports decisions as a `baseline.json` in the harness format. Proved on a planted sandbox fixture with exact recall and precision, including as a role denied what a real client user is denied (`tests/fixtures/account-review`). See `docs/decisions/account-review.md`.
+
+The [AI decision support proposal](docs/design/account-review-ai-decisions.md) shows how the agent turns findings into choices for the owner: each decision in the brief can say what each result of its check leads to and how the owner will know the action worked.
 
 ### `terraform-aws`
 

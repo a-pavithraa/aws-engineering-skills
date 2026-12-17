@@ -1354,6 +1354,13 @@ def readers(resource):
     return ARN_SERVICES.get(service, {service}) | {"cloudwatch"}
 
 
+# Services a rule reasons from beyond the resource's own: when one is denied, the rule's silence proves nothing.
+# Observability rules follow the alarm chain to its SNS subscribers; IDLE needs tags, stacks and every trigger source.
+RULE_READERS = {rule: {"sns"} for rule in RULES if rule.endswith("_NOT_OBSERVED") or rule == "ALARM_TOPIC_UNVERIFIED"}
+RULE_READERS["IDLE"] = {"resourcegroupstaggingapi", "cloudformation", "lambda", "events", "sns"}
+RULE_READERS["ELB_NO_TARGETS"] = {"elbv2"}
+
+
 def coverage(snapshot):
     rows = {}
     for call in snapshot.calls:
@@ -1757,11 +1764,16 @@ def evidence(report, top=3):
             "cannot_see": [f"{row['api']}: {row['consequence']}" for row in report["coverage"]],
             "workloads": out,
             "write": {"file": "notes.json", "shape": {"notes": [{k: "…" for k in NOTE_FIELDS}],
-                                                      "decisions": [{k: "…" for k in DECISION_FIELDS}],
+                                                      "decisions": [{**{k: "…" for k in DECISION_FIELDS},
+                                                                     "branches": [{"if": "…", "then": "…"}], "verify": "…"}],
                                                       "question": {"text": "…", "author": "…"}},
                       "rules": ["decisions: your reply to the owner, at most three, the same ones you give in chat: "
                                 "title (one line), observed (finding and date), matters, unknown, check (the smallest "
                                 "read-only command that could change the recommendation), cites, author.",
+                                "Optional per decision: branches, at most three {if: a result of the check, then: the "
+                                "next step for that result}, 300 characters each; no branch authorizes a change, it "
+                                "names what the owner decides next. verify: how the owner will know the action worked, "
+                                "at most 400 characters.",
                                 "question: the one question whose answer settles the most (often the 2 a.m. question "
                                 "when nobody answered it), at most 400 characters.",
                                 "One note per workload above, plain text, at most 900 characters per field.",
@@ -1776,6 +1788,7 @@ def evidence(report, top=3):
 
 
 DECISION_FIELDS = ("title", "observed", "matters", "unknown", "check", "cites", "author")
+DECISION_OPTIONAL = ("branches", "verify")
 
 
 def checked_command(check, what):
@@ -1795,32 +1808,55 @@ def load_brief(brief, findings):
     clean = []
     for index, decision in enumerate(decisions, 1):
         what = f"decision {index}"
-        if set(decision) != set(DECISION_FIELDS):
-            raise ValueError(f"{what}: fields must be {DECISION_FIELDS}, got {sorted(decision)}")
+        if not set(DECISION_FIELDS) <= set(decision) <= set(DECISION_FIELDS + DECISION_OPTIONAL):
+            raise ValueError(f"{what}: fields must be {DECISION_FIELDS}, optionally {DECISION_OPTIONAL}, got {sorted(decision)}")
+        branches = decision.get("branches", [])
+        if not isinstance(branches, list) or len(branches) > 3 or any(
+                not isinstance(b, dict) or set(b) != {"if", "then"} or max(len(str(b["if"])), len(str(b["then"]))) > 300
+                for b in branches):
+            raise ValueError(f"{what}: branches must be at most three {{if, then}} of at most 300 characters each")
+        if len(str(decision.get("verify", ""))) > 400:
+            raise ValueError(f"{what}: verify over 400 characters")
         if not decision["cites"] or set(decision["cites"]) - known:
             raise ValueError(f"{what} cites unknown findings: {sorted(set(decision['cites']) - known)}")
         checked_command(decision["check"], what)
         if len(decision["title"]) > 160 or any(len(str(decision[k])) > 900 for k in ("observed", "matters", "unknown", "check")):
             raise ValueError(f"{what}: title over 160 or a field over 900 characters")
-        clean.append({k: decision[k] for k in DECISION_FIELDS})
+        clean.append({k: decision[k] for k in DECISION_FIELDS + DECISION_OPTIONAL if k in decision})
     question = brief.get("question") or {}
     if question and (set(question) != {"text", "author"} or len(question["text"]) > 400):
         raise ValueError("question must be {text, author} with text of at most 400 characters")
     return {"decisions": clean, "question": question or None}
 
 
-def load_notes(notes, findings, workloads):
+def load_notes(notes, findings, workloads, edges=()):
     """Validate agent-written notes: they are untrusted input to a report a client will read."""
-    known = {finding_id(f) for f in findings}
+    known = {finding_id(f): f for f in findings}
     names = {g["name"] for g in workloads}
+    members = {g["name"]: {r["arn"] for r in g["resources"]} for g in workloads}
+    # A shared resource (a balancer in front of several services, a stream feeding another team's function) joins
+    # no workload, but what it triggers or routes to ties it to each: its findings are evidence for them too.
+    adjacent = {}
+    for src, dst, kind in edges:
+        if kind not in ("alarm action", "logs to") and src and dst:
+            adjacent.setdefault(str(src), set()).add(str(dst))
+            adjacent.setdefault(str(dst), set()).add(str(src))
     clean = []
     for note in notes:
         if set(note) != set(NOTE_FIELDS):
             raise ValueError(f"note fields must be {NOTE_FIELDS}, got {sorted(note)}")
         if note["workload"] not in names:
             raise ValueError(f"note for unknown workload {note['workload']!r}")
-        if not note["cites"] or set(note["cites"]) - known:
-            raise ValueError(f"note for {note['workload']} cites unknown findings: {sorted(set(note['cites']) - known)}")
+        if not note["cites"] or set(note["cites"]) - set(known):
+            raise ValueError(f"note for {note['workload']} cites unknown findings: {sorted(set(note['cites']) - set(known))}")
+        # A note explains one workload from its own evidence: a finding on one of its resources, or on a shared
+        # resource linked to one. Findings elsewhere may support it, not carry it.
+        own = members[note["workload"]]
+        related = own | {a for arn in own for a in adjacent.get(arn, ())}
+        if not any(known[c]["arn"] in related for c in note["cites"]):
+            belong = sorted({known[c].get("workload") or "(no workload)" for c in note["cites"]})
+            raise ValueError(f"note for {note['workload']} cites no finding in that workload or linked to it: "
+                             f"{sorted(note['cites'])} belong to {belong}")
         checked_command(note["check"], f"note for {note['workload']}")
         if any(len(str(note[k])) > 900 for k in ("happened", "uncertain", "check")):
             raise ValueError(f"note for {note['workload']}: a field is longer than 900 characters")
@@ -1879,14 +1915,27 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
     # A decision about another account or region, or outside the scope, is neither matched nor retired here.
     entries = [e for e in entries if e["root"] == root and (members is None or e.get("resource") in members)]
     checked = [f for f in findings if f["status"] == "FAIL"]
-    results = [Result(rule, root, "FAIL", "", RULES[rule][4],
-                      [{"id": f["rule"], "resource": f["arn"], "fix": f["fix"], "_key": i}
-                       for i, f in enumerate(checked) if f["rule"] == rule])
-               for rule in sorted({f["rule"] for f in checked})]
-    applied, retired = baseline.apply(results, entries, snapshot.today) if baseline else (results, [])
-    # Matching nothing proves the finding is gone only where this caller could read the resource's service.
+    # One result per rule the review evaluated, PASS when nothing failed: the matcher takes a result as proof the
+    # rule was checked here, so decisions on findings that are gone are retired. TAG_MISSING exists only in a
+    # scoped review (what links to the scope but lacks its tag), so an unscoped run says nothing about it.
+    evaluated = [rule for rule in RULES if rule != "TAG_MISSING" or scope]
+    results = [Result(rule, root, "FAIL" if failed else "PASS", "", RULES[rule][4], failed)
+               for rule in evaluated
+               for failed in [[{"id": f["rule"], "resource": f["arn"], "fix": f["fix"], "_key": i}
+                               for i, f in enumerate(checked) if f["rule"] == rule]]]
+    applied, retired = (baseline.apply(results, entries, snapshot.today, scanners=set(RULES), per_rule=True)
+                        if baseline else (results, []))
+    # Matching nothing proves the finding is gone only where this caller could read everything the rule needs: the
+    # resource's service, and the services the rule reasons from (alarm chains end at SNS, idleness needs triggers
+    # and tags). A finding the review itself marked UNVERIFIED on that resource is not gone either.
     unreadable = {row["api"].split(":")[0] for row in coverage(snapshot)}
-    hidden = [r for r in retired if unreadable & readers(r.split(" ", 2)[2])]
+    unverified = {(f["rule"], f["arn"]) for f in findings if f["status"] == "UNVERIFIED"}
+
+    def unprovable(key):
+        rule, _, resource = key.split(" ", 2)
+        return (rule, resource) in unverified or bool(unreadable & (readers(resource) | RULE_READERS.get(rule, set())))
+
+    hidden = [r for r in retired if unprovable(r)]
     retired = [r for r in retired if r not in hidden]
     kept = {}
     for result in applied:
@@ -1906,7 +1955,7 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
     for res in review.resources.values():
         counts[res["type"]] = counts.get(res["type"], 0) + 1
     workloads = groups(review, labels, findings)
-    written = load_notes(notes, findings, workloads)
+    written = load_notes(notes, findings, workloads, review.edges)
     for group in workloads:
         group["analysis"] = [n for n in written if n["workload"] == group["name"]]
     secured = security(prowler, snapshot, labels)
@@ -1951,9 +2000,25 @@ def main(argv=None):
         return 0
     if not args.html:
         parser.error("--html is required unless --find is given")
+    if args.by_tag:
+        # by_tag writes one report and summary per team; the single-report outputs have no team to belong to.
+        unsupported = [flag for flag, value in (("--scope", args.scope), ("--json", args.json), ("--evidence", args.evidence),
+                                                ("--notes", args.notes), ("--summary", args.summary)) if value]
+        if unsupported:
+            parser.error(f"--by-tag writes one report and summary per team; it does not take {', '.join(unsupported)}")
     entries = []
-    if args.baseline and args.baseline.is_file():
-        entries = json.loads(args.baseline.read_text(encoding="utf-8")).get("findings", [])
+    if args.baseline:
+        # A missing file must not pass for a first review: the report would show every decided finding as open again.
+        if not args.baseline.is_file():
+            parser.error(f"--baseline {args.baseline}: no such file")
+        try:
+            loaded = json.loads(args.baseline.read_text(encoding="utf-8"))
+        except ValueError as error:
+            parser.error(f"--baseline {args.baseline}: not JSON ({error})")
+        # {} or a notes file would pass for "no decisions" and show every decided finding as open again.
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("findings"), list):
+            parser.error(f"--baseline {args.baseline}: not a baseline.json; it needs a \"findings\" list")
+        entries = loaded["findings"]
     prowler = json.loads(args.prowler.read_text(encoding="utf-8")) if args.prowler else None
     written = json.loads(args.notes.read_text(encoding="utf-8")) if args.notes else {}
     notes = written.get("notes", [])
@@ -1972,8 +2037,11 @@ def main(argv=None):
     by_tier = {}
     for finding in open_findings:
         by_tier[finding["tier"]] = by_tier.get(finding["tier"], 0) + 1
+    expired = sum(1 for f in report["findings"] if f.get("expired"))
     print(f"{report['root']}: {len(open_findings)} open finding(s) by tier {dict(sorted(by_tier.items()))}, "
-          f"{len(report['findings']) - len(open_findings)} baselined, {len(report['coverage'])} API(s) not readable -> {args.html}")
+          f"{len(report['findings']) - len(open_findings)} baselined from {len(entries)} decision(s) loaded "
+          f"({expired} expired, {len(report['retired'])} finding(s) gone, {len(report['unverified_decisions'])} not checkable), "
+          f"{len(report['coverage'])} API(s) not readable -> {args.html}")
     return 0
 
 
