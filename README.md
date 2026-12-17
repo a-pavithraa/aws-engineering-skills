@@ -2,6 +2,8 @@
 
 Use Claude Code and Codex to create AWS projects from tested Terraform templates, enforce infrastructure standards in CI, and find operational failures in live AWS accounts.
 
+[Try the offline demo](#try-it-without-an-aws-account) ? [See the account review](#account-review-screenshots) ? [Browse all skills](#skills)
+
 ## Install
 
 ```bash
@@ -34,6 +36,55 @@ python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-revie
 The administrator sees 5 resources failing with nobody alerted; the restricted role sees 4, because API Gateway is denied and `arv-http-api` cannot be read. The restricted summary says so under **Not read** and names the read-only permission that would close the gap. Less access never reads as better news. Each **Start here** card is a decision the agent drafted from the evidence file, with what each result of its check leads to.
 
 Two more things to ask an agent with these skills installed, once it has AWS access: "Review this existing Terraform service without changing it" (the harness checks an isolated copy and says what stayed unverified) and "Create a small HTTP API and stop before deploying" (the template, its unresolved inputs and the local checks, with no deployment).
+
+## Account review screenshots
+
+These seven views use the bundled synthetic sandbox with restricted permissions. [Skip to the skills](#skills).
+
+### Account overview
+
+Four resources show recent failures without a visible alert route. The first recommendation walks through an EventBridge rule that failed to deliver all 39 events.
+
+![Account summary with findings by severity and a read-only check for the failing EventBridge rule](docs/screenshots/account-review/01-start.png)
+
+### Workload map
+
+Follow the failing rule to its Lambda target and see which other resources share that function.
+
+![Workload diagram highlighting the failed EventBridge delivery and its connections to Lambda and queues](docs/screenshots/account-review/02-workloads.png)
+
+### Monitoring coverage
+
+Check whether each live resource keeps logs, has an alarm for the relevant failure, and routes that alarm to a responder.
+
+![Monitoring summary and function-level table showing gaps in logging, alarms and alert delivery](docs/screenshots/account-review/03-monitoring.png)
+
+### Potential savings
+
+The demo estimates about $49 per month for potentially unused resources. Review the evidence with each owner before making changes. The demo excludes actual billing data.
+
+![Estimated monthly costs for empty and idle load balancers, provisioned concurrency and unused Elastic IPs](docs/screenshots/account-review/06-cost.png)
+
+<details>
+<summary>Investigation checklist for Lambda errors</summary>
+
+![Read-only diagnostic commands, suggested fixes and affected Lambda functions](docs/screenshots/account-review/04-todo.png)
+
+</details>
+
+<details>
+<summary>Finding details and owner decisions</summary>
+
+![Expanded alarm finding with evidence and fields for an owner, decision and review date](docs/screenshots/account-review/05-findings.png)
+
+</details>
+
+<details>
+<summary>Access gaps and the permissions needed to close them</summary>
+
+![Denied AWS calls alongside the checks they block and the permissions needed to run them](docs/screenshots/account-review/07-blind.png)
+
+</details>
 
 ## Skills
 
