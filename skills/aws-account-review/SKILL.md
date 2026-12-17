@@ -1,6 +1,6 @@
 ---
 name: aws-account-review
-description: "Use when someone asks whether a live AWS account is configured properly, or wants its Lambda functions, APIs, Step Functions, ECS services, queues, load balancers, EventBridge rules, Connect, logs, buckets and EC2 leftovers reviewed for missing alarms, dead-letter queues, retention, lifecycle, deprecated runtimes, failures, waste, and resources nobody uses or owns, often in an account built by hand over years. Read-only, works with any access, and writes a ranked HTML report with owners, cost, a baseline and, given Prowler output, security. Not for Terraform code (use aws-iac-team-harness)."
+description: "Use when asked for an offline demo or a read-only AWS account review. Check Lambda functions, APIs, Step Functions, ECS services, queues, load balancers, EventBridge rules, Connect, logs, buckets and EC2 leftovers for missing alarms, dead-letter queues, retention, lifecycle, deprecated runtimes, failures, waste, and resources nobody uses or owns. Writes a ranked HTML report with owners, cost, a baseline and, given Prowler output, security. Not for Terraform code (use aws-iac-team-harness)."
 ---
 
 # AWS account review
@@ -8,6 +8,12 @@ description: "Use when someone asks whether a live AWS account is configured pro
 Reviews what is running in an account, not the code that built it. A fixed collector records every API response once; the review runs offline on that snapshot, so the same snapshot always gives the same report. The agent does not explore the account with ad-hoc CLI calls: their coverage changes run to run and cannot be compared.
 
 Nothing here writes to AWS. Deleting or changing a resource is the owner's decision, made from the report, never the agent's.
+
+## Offline demo
+
+For a demo, skip live collection and the owner interview. From the repository root, use `tests/fixtures/account-review/snapshots/client_shaped.json` and the matching `tests/fixtures/account-review/notes/client_shaped.json`. Run `scripts/review.py` from this skill with the snapshot, `--notes`, and temporary paths for `--html` and `--summary`. If the fixtures are missing, ask for the repository checkout. Never substitute a live profile or run AWS commands during the demo, including checks requested in the panel.
+
+For an interactive demo, follow **Requests from the report** below. Start the server, give the user the private URL, poll for questions and reply in the panel using the fixture evidence.
 
 ## Before collecting
 

@@ -1,6 +1,6 @@
 ---
 name: aws-iac-team-harness
-description: "Use when a Terraform-on-AWS repository needs checks every agent and developer must pass: installing or updating the harness (fmt, validate, TFLint, Checkov with graph policies, mocked terraform tests), recording legacy findings in a baseline, adding the reference GitHub Actions plan/approve/apply workflow with plan provenance, or verifying a deployed Lambda, API, ECS service or EC2 fleet against the checkout, also during a rollout. Not for writing new infrastructure from scratch (use creating-aws-projects)."
+description: "Use when someone requests a read-only review of AWS Terraform code or a Terraform-on-AWS repository needs checks every agent and developer must pass: installing or updating the harness (fmt, validate, TFLint, Checkov with graph policies, mocked terraform tests), recording legacy findings in a baseline, adding the reference GitHub Actions plan/approve/apply workflow with plan provenance, or verifying a deployed Lambda, API, ECS service or EC2 fleet against the checkout, also during a rollout. Not for writing new infrastructure from scratch (use creating-aws-projects)."
 ---
 
 # AWS IaC team harness
@@ -8,6 +8,12 @@ description: "Use when a Terraform-on-AWS repository needs checks every agent an
 The harness turns rules into checks that fail. It installs scripts and config under `harness/` and one section of `AGENTS.md`, and never edits the project's Terraform.
 
 Hooks provide feedback; authority comes from IAM and protected CI. The agent's role must not be able to apply.
+
+## Read-only review
+
+When asked to review existing Terraform without changes, skip installation. Run this skill’s `scripts/check.py` against a temporary copy of the project, preserving relative module paths and any existing harness configuration. Keep generated files out of the original checkout. Inspect test and provider requirements first. Skip checks that could modify infrastructure or need live credentials and report them as unverified. Do not apply changes, edit the baseline or install workflows.
+
+Lead with the highest-priority finding, its environment and resource, the evidence and the smallest suggested fix. Name any checks that could not run. If nothing failed, distinguish a complete pass from incomplete coverage.
 
 ## Install or update
 

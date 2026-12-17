@@ -22,9 +22,26 @@ To install manually in Claude Code, run these commands. The marketplace keeps it
 /plugin install aws-infrastructure-skills@aws-serverless-skill
 ```
 
+## What to ask Claude Code or Codex
+
+| Where to start | Prompt |
+| --- | --- |
+| [Terraform project](#aws-iac-team-harness) | Review my AWS Terraform code without changing anything. What should I fix first? |
+| [Live AWS account](#aws-account-review) | Review my AWS account without making changes. Show me what’s failing and open the report. |
+| [New project](#creating-aws-projects) | Create a small HTTP API and stop before deploying. |
+
 ## Try it without an AWS account
 
-The account review runs offline from a recorded snapshot. Two are bundled: the same sandbox account read as an administrator and as a role with the access a client usually grants. Render both with the agent's example briefs, then read the two summaries side by side:
+Try this from the repository root.
+
+> Open the offline AWS account review demo so I can ask questions in the report.
+
+Open the private link the agent gives you. [Ask about a finding](#serve-the-report-and-ask-the-agent) or [preview the screenshots](#account-review-screenshots).
+
+<details>
+<summary>Run the demo manually and compare two permission levels</summary>
+
+These commands render the same sandbox as an administrator and as a role with restricted access.
 
 ```bash
 python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-review/snapshots/admin.json \
@@ -35,15 +52,11 @@ python3 skills/aws-account-review/scripts/review.py tests/fixtures/account-revie
 
 The administrator sees 5 resources failing with nobody alerted; the restricted role sees 4, because API Gateway is denied and `arv-http-api` cannot be read. The restricted summary says so under **Not read** and names the read-only permission that would close the gap. Less access never reads as better news. Each **Start here** card is a decision the agent drafted from the evidence file, with what each result of its check leads to.
 
-Two more things to ask an agent with these skills installed, once it has AWS access: "Review this existing Terraform service without changing it" (the harness checks an isolated copy and says what stayed unverified) and "Create a small HTTP API and stop before deploying" (the template, its unresolved inputs and the local checks, with no deployment).
+</details>
 
 ## Serve the report and ask the agent
 
-Open the HTML file directly to explore it on your own. Serve it locally to ask Claude Code or Codex about a finding and read the reply alongside the evidence.
-
-**Try this prompt in your coding agent from the repository root.**
-
-> Use the aws-account-review skill to render the bundled client_shaped snapshot with its example notes in a temporary directory. Start the report with serve.py, give me the local URL, and listen for questions with poll. Reply in the Agent panel and resume polling after each reply. Use only the snapshot. Do not call AWS.
+Opening the HTML file directly lets you explore the report. The [offline demo prompt](#try-it-without-an-aws-account) also starts a local server so you can ask questions in the **Agent** panel.
 
 Open the full URL the agent prints. In **Start here**, find the EventBridge recommendation, click **Ask why**, enter “Do the 39 failed deliveries prove that the Lambda permission is missing?”, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
 
@@ -149,11 +162,9 @@ The harness gives developers and coding agents the same Terraform checks to run 
 
 [Run the example](docs/examples/team-harness/README.md) · [Inspect the failure](docs/examples/team-harness/before.json) · [Check the fix](docs/examples/team-harness/after.json) · [See a plan that replaces an orders table](docs/examples/team-harness/plan.md)
 
-**Try it on an existing service** by asking your agent for a read-only review.
+For a [read-only review](#what-to-ask-claude-code-or-codex), the agent checks a temporary copy and reports the affected environment, the smallest fix and any checks it could not run.
 
-> Use aws-iac-team-harness to review a temporary copy of this Terraform service. Show me the highest-priority finding, the affected environment and the smallest fix. Tell me which checks could not run. Leave my checkout and AWS account unchanged.
-
-Installs checks into a Terraform repository with `scripts/apply_harness.py`. A rerun updates only the files that nobody edited.
+To install the checks in your repository, use `scripts/apply_harness.py`. A rerun updates only files nobody edited.
 
 | Script | What it does |
 | --- | --- |
