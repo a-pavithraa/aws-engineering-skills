@@ -22,8 +22,9 @@ if sys.version_info < (3, 10):
     sys.exit(f"ERROR: install.py needs Python 3.10 or later, and this is {sys.version.split()[0]}.")
 
 HERE = Path(__file__).resolve().parent
+REPOSITORY = "a-pavithraa/aws-engineering-skills"
+# Keep both identifiers stable so existing Claude and Codex installs are recognized.
 MARKETPLACE = "aws-serverless-skill"
-REPOSITORY = "a-pavithraa/aws-serverless-skill"
 MARKER = ".installed-by-aws-serverless-skill"
 REVISION = ".revision"
 

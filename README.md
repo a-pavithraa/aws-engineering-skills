@@ -1,22 +1,22 @@
-# AWS skills for coding agents
+# AWS Engineering Skills
 
-Skills for Claude Code and Codex that create AWS applications in Terraform from tested templates, install the checks every agent and developer must pass, review live accounts, and give current guidance for Lambda, API Gateway, DynamoDB, Amazon Connect and Terraform.
+Use Claude Code and Codex to create AWS projects from tested Terraform templates, enforce infrastructure standards in CI, and find operational failures in live AWS accounts.
 
 ## Install
 
 ```bash
-git clone https://github.com/a-pavithraa/aws-serverless-skill.git
-cd aws-serverless-skill
+git clone https://github.com/a-pavithraa/aws-engineering-skills.git
+cd aws-engineering-skills
 python3 install.py            # Claude Code
 python3 install.py --codex    # Codex
 ```
 
 The script needs Python 3.10 or later. You can run it again safely. For Claude Code, it adds this marketplace, installs the plugin at user scope and turns on auto-update. For Codex, it copies the skill folders into `~/.codex/skills` and replaces only the folders that it copied before.
 
-Without the script, in Claude Code:
+To install manually in Claude Code, run these commands. The marketplace keeps its original name, `aws-serverless-skill`, so existing installations can continue to receive updates.
 
 ```
-/plugin marketplace add a-pavithraa/aws-serverless-skill
+/plugin marketplace add a-pavithraa/aws-engineering-skills
 /plugin install aws-infrastructure-skills@aws-serverless-skill
 ```
 
