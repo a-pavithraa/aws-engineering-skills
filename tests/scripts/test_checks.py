@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -85,6 +86,32 @@ class AggregateTest(unittest.TestCase):
 
     def test_no_checks_is_unverified(self):
         self.assertEqual(("UNVERIFIED", 2), check.aggregate([]))
+
+
+class RootChecksTest(unittest.TestCase):
+    def test_checkov_runs_beside_the_terraform_steps_and_keeps_its_place_in_the_report(self):
+        checker = check.Checker(Path("."), Path("."), {"terraform": "terraform"})
+        checkov_started = threading.Event()
+
+        def step(check_id, wait_for_checkov=False):
+            def run_step(*_):
+                overlapped = checkov_started.wait(10) if wait_for_checkov else True
+                return check.CheckResult(check_id, ".", "PASS" if overlapped else "FAIL")
+            return run_step
+
+        def checkov(*_):
+            checkov_started.set()
+            return [check.CheckResult("checkov", ". [dev]", "PASS")]
+
+        checker.fmt, checker.init, checker.tflint, checker.terraform_test = (
+            step("fmt"), step("init"), step("tflint"), step("terraform-test"))
+        checker.validate = step("validate", wait_for_checkov=True)
+        checker.checkov = checkov
+
+        results = checker.root_checks(Path("."))
+
+        self.assertEqual(["fmt", "init", "validate", "tflint", "checkov", "terraform-test"], [r.id for r in results])
+        self.assertEqual({"PASS"}, {r.status for r in results}, "validate finished before Checkov started")
 
 
 class Workdir(unittest.TestCase):

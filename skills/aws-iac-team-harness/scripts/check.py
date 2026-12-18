@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -181,11 +182,13 @@ class Checker:
             results += [unverified(c, name, reason) for c in ("validate", "tflint", "terraform-test")]
             results += timed(self.checkov, root, name)
             return results
-        results += timed(self.validate, terraform, root, name)
-        results += timed(self.tflint, root, name)
-        results += timed(self.checkov, root, name)
-        results += timed(self.terraform_test, terraform, root, name)
-        return results
+        # Checkov reads only the .tf files, so it runs beside the Terraform steps; it starts after init, which writes.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            checkov = pool.submit(timed, self.checkov, root, name)
+            validate = timed(self.validate, terraform, root, name)
+            tflint = timed(self.tflint, root, name)
+            terraform_test = timed(self.terraform_test, terraform, root, name)
+            return results + validate + tflint + checkov.result() + terraform_test
 
     def fmt(self, terraform, root, name):
         completed, error = run([terraform, "fmt", "-check", "-recursive", "-list=true", "-no-color", str(root)])
