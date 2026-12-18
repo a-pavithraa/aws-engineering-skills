@@ -32,6 +32,10 @@ To install manually in Claude Code, run these commands. The marketplace keeps it
 
 ## Try it without an AWS account
 
+A one-minute tour of the report on a synthetic account. The agent's reply in it is scripted.
+
+https://github.com/user-attachments/assets/132ad836-f497-4c7d-8290-468df81a21af
+
 Try this from the repository root.
 
 > Open the offline AWS account review demo so I can ask questions in the report.
@@ -178,7 +182,7 @@ Custom Checkov checks exist only where no upstream check covers the requirement:
 
 ### `aws-account-review`
 
-Reviews a live account read-only, with whatever access the caller has: Lambda, ECS, SQS, load balancers, log groups, S3, and EC2 leftovers (stopped instances, unattached volumes, unused Elastic IPs). `scripts/collect.py` records every API response once (a denied call is recorded, not skipped); `scripts/review.py` ranks findings by harm from that snapshot, offline, and writes one HTML report and a short Markdown summary. No model is needed to produce either: run the two scripts. Tier 1 is live, failing in the last 7 days, and nobody is alerted; tier 5 is idle. The report also shows cost (Cost Explorer with `--cost`, Cost Optimization Hub, what unused resources cost a month) and, given Prowler output, security. Each finding names its owner (tag, stack, AWS-created or CloudTrail creator) and the CLI command that reproduces it, and the report exports decisions as a `baseline.json` in the harness format. Proved on a planted sandbox fixture with exact recall and precision, including as a role denied what a real client user is denied (`tests/fixtures/account-review`). See `docs/decisions/account-review.md`.
+Reviews a live account read-only, with whatever access the caller has: Lambda, ECS, SQS, load balancers, log groups, S3, EC2 leftovers (stopped instances, unattached volumes, unused Elastic IPs), and what is billed by the hour while barely used (NAT gateways and interface endpoints with no traffic, API caches nothing hits, unused table capacity and stream shards, a second trail copying management events, alarms on deleted resources). `scripts/collect.py` records every API response once (a denied call is recorded, not skipped); `scripts/review.py` ranks findings by harm from that snapshot, offline, and writes one HTML report and a short Markdown summary. No model is needed to produce either: run the two scripts. Tier 1 is live, failing in the last 7 days, and nobody is alerted; tier 5 is idle. The report also shows cost (Cost Explorer with `--cost`, Cost Optimization Hub, what unused resources cost a month) and, given Prowler output, security. Each finding names its owner (tag, stack, AWS-created or CloudTrail creator) and the CLI command that reproduces it, and the report exports decisions as a `baseline.json` in the harness format. Proved on a planted sandbox fixture with exact recall and precision, including as a role denied what a real client user is denied (`tests/fixtures/account-review`). See `docs/decisions/account-review.md`.
 
 The [AI decision support proposal](docs/design/account-review-ai-decisions.md) shows how the agent turns findings into choices for the owner: each decision in the brief can say what each result of its check leads to and how the owner will know the action worked.
 

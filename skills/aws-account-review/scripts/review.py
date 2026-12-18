@@ -24,6 +24,7 @@ Findings this caller cannot check are listed as UNVERIFIED, never as passes.
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import namedtuple
@@ -58,6 +59,16 @@ PC_PRICE_GB_SECOND = {"x86_64": 0.0000041667, "arm64": 0.0000033334}
 PC_UNUSED = 0.20                 # provisioned concurrency whose busiest day used less than this share
 STOPPED_DAYS = 30
 SECONDS_A_MONTH = 30 * 86400
+HOURS_A_MONTH = 730
+NAT_PRICE_MONTH = 0.045 * HOURS_A_MONTH
+ENDPOINT_PRICE_AZ_MONTH = 0.01 * HOURS_A_MONTH  # an interface endpoint, per Availability Zone it has a network interface in
+API_CACHE_PRICE_HOUR = {"0.5": 0.02, "1.6": 0.038, "6.1": 0.2, "13.5": 0.25, "28.4": 0.5, "58.2": 1.0, "118": 1.9, "237": 3.8}
+DDB_PRICE_HOUR = {"read": 0.00013, "write": 0.00065}  # one provisioned capacity unit
+SHARD_PRICE_MONTH = 0.015 * HOURS_A_MONTH
+SHARD_BYTES_DAY = 1024 * 1024 * 86400  # 1 MiB/s written per shard
+ALARM_PRICE_MONTH = {"standard": 0.10, "high": 0.30}  # per metric the alarm reads
+CAPACITY_UNUSED = 0.20  # tables and streams whose busiest day averaged less than this share of what is provisioned
+MIN_MONTHLY = 1.0       # waste below this a month is not worth a finding
 ASYNC_PRINCIPALS = {"events.amazonaws.com", "s3.amazonaws.com", "sns.amazonaws.com", "iot.amazonaws.com",
                     "logs.amazonaws.com", "ses.amazonaws.com", "config.amazonaws.com"}
 OWNER_TAGS = ("owner", "team", "project", "application", "app", "service")
@@ -163,12 +174,43 @@ RULES = {
                                    "awslabs/serverless-rules 'Lambda EventSourceMapping Failure Destination'.", "", "",
                                    "Set MaximumRetryAttempts (or MaximumRecordAgeInSeconds), turn on "
                                    "BisectBatchOnFunctionError, and add an on-failure destination."),
+    "S3_LIFECYCLE_GAPS": ("Lifecycle rules keep old versions or unfinished uploads",
+                          "A versioned bucket without a noncurrent-version expiry keeps every overwritten and deleted object; "
+                          "parts of uploads that never finished are billed until aborted. Trusted Advisor 'incomplete multipart "
+                          "upload abort configuration'.", "", "",
+                          "Add NoncurrentVersionExpiration (versioned buckets) and AbortIncompleteMultipartUpload to the "
+                          "lifecycle configuration. put-bucket-lifecycle-configuration replaces every rule: include the existing ones."),
+    "CLOUDTRAIL_DUPLICATE": ("Trail records management events another trail already records",
+                             "Only the first copy of management events in a Region is free; each further copy is billed, "
+                             "$2.00 per 100,000 events. CloudTrail pricing.", "", "",
+                             "Keep one trail for management events here; turn them off on the others (put-event-selectors) "
+                             "or delete those trails, after checking nothing reads their bucket or log group."),
+    "APIGW_CACHE_UNUSED": ("API cache never hit", "A stage cache is billed by the hour from the moment it is enabled, "
+                           "whether any method uses it or not.", "", "",
+                           "Turn the stage cache off, or enable caching on the methods meant to use it."),
+    "DDB_CAPACITY_UNUSED": ("Provisioned table capacity mostly unused", "Provisioned read and write capacity is billed by the "
+                            "hour whether used or not.", "", "",
+                            "Lower the provisioned capacity (or the auto scaling minimum) to what the busiest day needs, or "
+                            "switch the table to on-demand."),
+    "KINESIS_SHARDS_UNUSED": ("Stream shards mostly unused", "Each provisioned shard is billed by the hour, about $10.95 a "
+                              "month, whether data arrives or not.", "", "",
+                              "Reduce the shard count (update-shard-count) to what the busiest day needs, or delete the "
+                              "stream if nothing writes to it."),
+    "ALARM_ORPHANED": ("Alarm on a resource that no longer exists", "It can never fire, and is billed every month.", "", "",
+                       "Confirm the resource is gone, then delete the alarm (delete-alarms)."),
     "TAG_MISSING": ("Linked to the scope, but untagged", "Tag-based reports, cost allocation and access policies miss it.",
                     "", "", "Add the scope's tag, so the next scoped review and the bill find it without the link."),
     "IDLE": ("Idle", "No traffic in the window, no trigger, no stack, not AWS-created.", "", "",
              "Confirm with the owner, then delete (export data first)."),
 }
 RULE_ORDER = {rule: index for index, rule in enumerate(RULES)}
+# What "idle" means for each kind of resource, as the finding's title; the rule stays IDLE for baselines and filters.
+IDLE_TITLES = {"function": "Function not invoked in the window", "queue": "Queue with no messages in the window",
+               "service": "ECS service scaled to zero", "cluster": "ECS cluster with nothing running",
+               "log_group": "Log group of a deleted function", "load_balancer": "Load balancer with no traffic",
+               "instance": "Instance stopped 30 days or more", "volume": "Volume not attached to any instance",
+               "address": "Elastic IP not attached to anything", "nat_gateway": "NAT gateway with no traffic",
+               "vpc_endpoint": "Interface endpoint with no traffic"}
 # what a workload is named after: what does the work, never a volume, address or log group when anything else is there
 NAME_RANK = {kind: 0 for kind in ("function", "service", "queue", "state_machine", "api")}
 NAME_RANK.update({kind: 1 for kind in ("instance", "load_balancer", "event_rule", "connect_instance", "cluster", "bucket", "topic")})
@@ -240,7 +282,19 @@ SERIES = {"function": (("AWS/Lambda", "Invocations", "Sum"), ("AWS/Lambda", "Err
           "api": (("AWS/ApiGateway", "Count", "Sum"), ("AWS/ApiGateway", "5XXError", "Sum"))}
 # Configuration findings never outrank failures and missing alarms, whatever state their resource is in.
 CONFIGURATION = {"LAMBDA_RUNTIME", "LAMBDA_TRACING", "LOG_RETENTION", "SQS_DLQ", "ECS_INSIGHTS", "ECS_NO_LOGS", "S3_LIFECYCLE",
-                 "LAMBDA_PC_UNUSED", "TAG_MISSING", "EVENTS_TARGET_NO_DLQ", "CONNECT_FLOW_LOGS", "STREAM_NO_FAILURE_HANDLING"}
+                 "LAMBDA_PC_UNUSED", "TAG_MISSING", "EVENTS_TARGET_NO_DLQ", "CONNECT_FLOW_LOGS", "STREAM_NO_FAILURE_HANDLING",
+                 "S3_LIFECYCLE_GAPS", "CLOUDTRAIL_DUPLICATE", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED"}
+# Cleanup candidates: nothing would break if they went.
+WASTE = {"IDLE", "ELB_NO_TARGETS", "ALARM_ORPHANED"}
+# Alarm dimensions naming a resource this review lists, by the namespace that uses them; the listing that proves it gone.
+ALARM_TARGETS = {("AWS/Lambda", "FunctionName"): ("lambda", "list_functions"), ("AWS/SQS", "QueueName"): ("sqs", "list_queues"),
+                 ("AWS/ApplicationELB", "LoadBalancer"): ("elbv2", "describe_load_balancers"),
+                 ("AWS/NetworkELB", "LoadBalancer"): ("elbv2", "describe_load_balancers"),
+                 ("AWS/States", "StateMachineArn"): ("stepfunctions", "list_state_machines"),
+                 ("AWS/ApiGateway", "ApiName"): ("apigateway", "get_rest_apis"), ("AWS/ApiGateway", "ApiId"): ("apigatewayv2", "get_apis"),
+                 ("AWS/DynamoDB", "TableName"): ("dynamodb", "list_tables"), ("AWS/SNS", "TopicName"): ("sns", "list_topics"),
+                 ("AWS/Kinesis", "StreamName"): ("kinesis", "list_streams"),
+                 ("AWS/NATGateway", "NatGatewayId"): ("ec2", "describe_nat_gateways")}
 # What went wrong, as opposed to what is missing: a resource with one of these and a missing alarm is at risk.
 FAILURE_RULES = {"LAMBDA_ERRORS", "LAMBDA_THROTTLES", "SQS_MESSAGE_AGE", "DLQ_HAS_MESSAGES", "ECS_UNSTABLE",
                  "ELB_NO_HEALTHY_TARGET", "EVENTS_FAILED", "CONNECT_FAILURES", "SFN_FAILED", "APIGW_5XX", "STREAM_ITERATOR_AGE"}
@@ -287,6 +341,14 @@ CONSEQUENCES = {
     ("ec2", "describe_instances"): "EC2 instances not reviewed.",
     ("ec2", "describe_volumes"): "Unattached EBS volumes not reviewed.",
     ("ec2", "describe_addresses"): "Unused Elastic IPs not reviewed.",
+    ("ec2", "describe_nat_gateways"): "Idle NAT gateways not reviewed; alarms on deleted ones not found.",
+    ("ec2", "describe_vpc_endpoints"): "Idle interface endpoints not reviewed.",
+    ("cloudtrail", "get_event_selectors"): "Whether two trails record the same management events, billed twice, is unknown.",
+    ("cloudtrail", "get_trail_status"): "Whether two trails record the same management events, billed twice, is unknown.",
+    ("apigateway", "get_stages"): "REST API stage caches not reviewed.",
+    ("dynamodb", "describe_table"): "Provisioned table capacity not reviewed.",
+    ("kinesis", "list_streams"): "Kinesis streams not reviewed.",
+    ("kinesis", "describe_stream_summary"): "Stream shard counts unknown: unused shards not reviewed.",
     ("cost-optimization-hub", "list_enrollment_statuses"): "Savings recommendations unknown.",
     ("cost-optimization-hub", "list_recommendations"): "Savings recommendations unknown.",
     ("ce", "get_cost_and_usage"): "Spend by service unknown.",
@@ -569,7 +631,25 @@ class Review:
             self.add(f"{prefix}:volume/{volume['VolumeId']}", "volume", named(volume, "VolumeId"), volume, to_dt(volume.get("CreateTime")))
         for address in self.s.items("ec2", "describe_addresses", "Addresses"):
             if address.get("AllocationId"):
-                self.add(f"{prefix}:elastic-ip/{address['AllocationId']}", "address", named(address, "AllocationId"), address)
+                name = named(address, "AllocationId")  # an owner knows the address, not its allocation ID
+                self.add(f"{prefix}:elastic-ip/{address['AllocationId']}", "address",
+                         address.get("PublicIp", name) if name == address["AllocationId"] else name, address)
+        for call in self.s.find("dynamodb", "describe_table"):
+            table = call["pages"][0].get("Table", {}) if call["status"] == "ok" and call["pages"] else {}
+            if table.get("TableArn"):
+                self.add(table["TableArn"], "table", table["TableName"], table, to_dt(table.get("CreationDateTime")))
+        for call in self.s.find("kinesis", "describe_stream_summary"):
+            stream = call["pages"][0].get("StreamDescriptionSummary", {}) if call["status"] == "ok" and call["pages"] else {}
+            if stream.get("StreamARN"):
+                self.add(stream["StreamARN"], "stream", stream["StreamName"], stream, to_dt(stream.get("StreamCreationTimestamp")))
+        for gateway in self.s.items("ec2", "describe_nat_gateways", "NatGateways"):
+            if gateway.get("State") == "available":
+                self.add(f"{prefix}:natgateway/{gateway['NatGatewayId']}", "nat_gateway", named(gateway, "NatGatewayId"), gateway,
+                         to_dt(gateway.get("CreateTime")))
+        for endpoint in self.s.items("ec2", "describe_vpc_endpoints", "VpcEndpoints"):
+            if endpoint.get("VpcEndpointType") == "Interface" and endpoint.get("State", "").lower() == "available":
+                self.add(f"{prefix}:vpc-endpoint/{endpoint['VpcEndpointId']}", "vpc_endpoint", named(endpoint, "VpcEndpointId"),
+                         endpoint, to_dt(endpoint.get("CreationTimestamp")))
         for service in self.s.items("ecs", "describe_services", "services"):
             updated = max([to_dt(d.get("updatedAt")) for d in service.get("deployments", []) if d.get("updatedAt")] or [None],
                           key=lambda d: d or datetime.min.replace(tzinfo=timezone.utc))
@@ -907,10 +987,10 @@ class Review:
         stacks_readable = bool(self.s.find("cloudformation", "describe_stacks")) and not self.s.blind("cloudformation", "describe_stacks")
         is_dlq = {e[1] for e in self.edges if e[2] in ("dead-letter", "destination OnFailure")}
 
-        def add(rule, res, detail, repro, status="FAIL", days=(), monthly=0.0):
+        def add(rule, res, detail, repro, status="FAIL", days=(), monthly=0.0, since=""):
             findings.append({"rule": rule, "arn": res["arn"], "name": res["name"], "type": res["type"],
                              "status": status, "detail": detail, "repro": repro, "days": sorted(days),
-                             "monthly": round(monthly, 2)})
+                             "monthly": round(monthly, 2), **({"since": since} if since else {})})
 
         def idle(res, traffic, why, repro, monthly=0.0):
             if traffic is None or traffic or blind_triggers or self.touching(res["arn"]):
@@ -1268,7 +1348,8 @@ class Review:
             monthly = sum(d.get("Size", 0) * EBS_PRICE_GB_MONTH.get(d.get("VolumeType"), 0.08) for d in disks)
             add("IDLE", res, f"stopped since {when:%Y-%m-%d}; its {size} GB of EBS volumes are still billed, "
                              f"about ${monthly:,.2f} a month", f"aws ec2 describe-instances {self.cli} --instance-ids {raw['InstanceId']} "
-                             '--query "Reservations[].Instances[].[State.Name,StateTransitionReason]"', monthly=monthly)
+                             '--query "Reservations[].Instances[].[State.Name,StateTransitionReason]"', monthly=monthly,
+                since=f"stopped {when:%Y-%m-%d}")
             state[res["arn"]] = {"idle": True}
         for res in self.by_type("volume"):
             raw = res["raw"]
@@ -1285,6 +1366,26 @@ class Review:
                     f"aws ec2 describe-addresses {self.cli} --allocation-ids {raw['AllocationId']}", monthly=EIP_PRICE_MONTH)
                 state[res["arn"]] = {"idle": True}
 
+        for res in self.by_type("nat_gateway"):
+            gateway = res["raw"]["NatGatewayId"]
+            sent = self.metric("AWS/NATGateway", "BytesOutToDestination", "Sum", gateway)
+            if sent is not None and not sum(sent) and not self.stacks.get(res["arn"]):
+                add("IDLE", res, f"0 bytes sent in {self.s.data.get('window_days', 90)} days; about ${NAT_PRICE_MONTH:,.2f} a month "
+                                 "before data", self.stats_cmd("AWS/NATGateway", "BytesOutToDestination", "Sum", "NatGatewayId", gateway),
+                    monthly=NAT_PRICE_MONTH)
+                state[res["arn"]] = {"idle": True}
+        for res in self.by_type("vpc_endpoint"):
+            raw = res["raw"]
+            used = self.metric("AWS/PrivateLinkEndpoints", "BytesProcessed", "Sum", raw["VpcEndpointId"])
+            if used is not None and not sum(used) and not self.stacks.get(res["arn"]):
+                zones = max(len(raw.get("SubnetIds", [])), 1)
+                monthly = zones * ENDPOINT_PRICE_AZ_MONTH
+                add("IDLE", res, f"{raw.get('ServiceName')}: 0 bytes in {self.s.data.get('window_days', 90)} days; "
+                                 f"{plural(zones, 'Availability Zone')}, about ${monthly:,.2f} a month",
+                    f"aws ec2 describe-vpc-endpoints {self.cli} --vpc-endpoint-ids {raw['VpcEndpointId']} "
+                    '--query "VpcEndpoints[].[ServiceName,SubnetIds,CreationTimestamp]"', monthly=monthly)
+                state[res["arn"]] = {"idle": True}
+
         for res in self.by_type("bucket"):
             name = res["name"]
             status, page = self.s.page("s3", "get_bucket_lifecycle_configuration", Bucket=name)
@@ -1293,8 +1394,13 @@ class Review:
                 versioned = versioning.get("Status") == "Enabled"
                 add("S3_LIFECYCLE", res, "no lifecycle rule" + ("; versioned, so every old version is kept" if versioned else ""),
                     f"aws s3api get-bucket-lifecycle-configuration {self.cli} --bucket {name}")
+            elif status == "ok":
+                gaps = self.lifecycle_gaps(name, page)
+                if gaps:
+                    add("S3_LIFECYCLE_GAPS", res, "; ".join(gaps), f"aws s3api get-bucket-lifecycle-configuration {self.cli} --bucket {name}")
             state[res["arn"]] = {"live": None, "failing": False, "observed": None}
 
+        self.capacity_rules(add, state)
         every_alarm = (self.alarms or []) + self.s.items("cloudwatch", "describe_alarms", "CompositeAlarms")
         for topic in sorted({a for alarm in every_alarm for a in alarm.get("AlarmActions", []) if ":sns:" in a}):
             if self.subscriptions.get(topic, None) is None:
@@ -1310,14 +1416,170 @@ class Review:
                     f"aws sns list-subscriptions-by-topic {self.cli} --topic-arn {topic}", status="UNVERIFIED")
         return findings, state
 
+    def lifecycle_gaps(self, bucket, page):
+        """What an existing lifecycle configuration still keeps forever. Any enabled rule counts, whatever its filter."""
+        rules = [r for r in page.get("Rules", []) if r.get("Status") == "Enabled"]
+        _, versioning = self.s.page("s3", "get_bucket_versioning", Bucket=bucket)
+        gaps = []
+        if versioning.get("Status") in ("Enabled", "Suspended") and not any(r.get("NoncurrentVersionExpiration") for r in rules):
+            gaps.append(f"versioning {versioning['Status'].lower()} and no rule expires old versions")
+        if not any(r.get("AbortIncompleteMultipartUpload") for r in rules):
+            gaps.append("no rule aborts unfinished multipart uploads")
+        return gaps
+
+    def capacity_rules(self, add, state):
+        """What is billed by the hour while barely used: stage caches, provisioned tables and shards, duplicate trails, and
+        alarms on what is gone."""
+        days = self.s.data.get("window_days", 90)
+        names = {r["raw"]["id"]: r for r in self.by_type("api") if r["raw"]["kind"] == "rest"}
+        for call in self.s.find("apigateway", "get_stages"):
+            res = names.get(call["params"]["restApiId"])
+            if not res or call["status"] != "ok" or state.get(res["arn"], {}).get("shared_name"):
+                continue
+            for stage in sorted(self.s.items("apigateway", "get_stages", "item", **call["params"]), key=lambda st: st["stageName"]):
+                hits = self.metric("AWS/ApiGateway", "CacheHitCount", "Sum", f"{res['name']}/{stage['stageName']}")
+                if not stage.get("cacheClusterEnabled") or hits is None or sum(hits):
+                    continue
+                size = str(stage.get("cacheClusterSize", "0.5"))
+                monthly = API_CACHE_PRICE_HOUR.get(size, API_CACHE_PRICE_HOUR["0.5"]) * HOURS_A_MONTH
+                add("APIGW_CACHE_UNUSED", res, f"stage {stage['stageName']}: {size} GB cache, 0 cache hits in {days} days; "
+                                               f"about ${monthly:,.2f} a month", self.stats_cmd(
+                                                   "AWS/ApiGateway", "CacheHitCount", "Sum", "ApiName", res["name"])
+                    .replace(f"Value={res['name']}", f"Value={res['name']} Name=Stage,Value={stage['stageName']}"), monthly=monthly)
+
+        for res in self.by_type("table"):
+            raw = res["raw"]
+            if raw.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED") != "PROVISIONED":
+                continue
+            # shortcut: the table only; provisioned global secondary indexes are billed too. Add them when one shows up.
+            unused, monthly = [], 0.0
+            for kind, metric, field in (("read", "ConsumedReadCapacityUnits", "ReadCapacityUnits"),
+                                        ("write", "ConsumedWriteCapacityUnits", "WriteCapacityUnits")):
+                provisioned = raw.get("ProvisionedThroughput", {}).get(field, 0)
+                consumed = self.metric("AWS/DynamoDB", metric, "Sum", res["name"])
+                if not provisioned or consumed is None:
+                    continue
+                share = max(consumed, default=0.0) / 86400 / provisioned
+                if share < CAPACITY_UNUSED:
+                    unused.append(f"{provisioned} {kind} units, busiest day averaged {share:.0%}")
+                    monthly += provisioned * DDB_PRICE_HOUR[kind] * HOURS_A_MONTH * (1 - share)
+            if unused and monthly >= MIN_MONTHLY:
+                add("DDB_CAPACITY_UNUSED", res, f"{'; '.join(unused)} (a daily average: minute peaks can be higher); about "
+                                               f"${monthly:,.2f} a month unused",
+                    self.stats_cmd("AWS/DynamoDB", "ConsumedReadCapacityUnits", "Sum", "TableName", res["name"]), monthly=monthly)
+
+        for res in self.by_type("stream"):
+            raw = res["raw"]
+            shards = raw.get("OpenShardCount", 0)
+            written = self.metric("AWS/Kinesis", "IncomingBytes", "Sum", res["name"])
+            if raw.get("StreamModeDetails", {}).get("StreamMode") == "ON_DEMAND" or not shards or written is None:
+                continue
+            share = max(written, default=0.0) / (shards * SHARD_BYTES_DAY)
+            if not sum(written):
+                detail, monthly = f"{plural(shards, 'shard')}, nothing written in {days} days", shards * SHARD_PRICE_MONTH
+            elif shards > 1 and share < CAPACITY_UNUSED:
+                needed = max(1, math.ceil(share * shards))
+                detail = (f"{shards} shards, busiest day averaged {share:.0%} of their write capacity (a daily average: "
+                          f"minute peaks and the 1,000 records/s limit can need more); {needed} would carry it")
+                monthly = (shards - needed) * SHARD_PRICE_MONTH
+            else:
+                continue
+            add("KINESIS_SHARDS_UNUSED", res, f"{detail}; about ${monthly:,.2f} a month",
+                self.stats_cmd("AWS/Kinesis", "IncomingBytes", "Sum", "StreamName", res["name"]), monthly=monthly)
+
+        self.duplicate_trails(add)
+        self.orphaned_alarms(add)
+
+    def duplicate_trails(self, add):
+        """Logging trails whose management events another trail here already records: only the first copy is free. The
+        organization trail, then multi-region trails, are taken as the copy to keep."""
+        trails = []
+        for trail in self.s.items("cloudtrail", "describe_trails", "trailList"):
+            arn = trail["TrailARN"]
+            status, selectors = self.s.page("cloudtrail", "get_event_selectors", TrailName=arn)
+            logging_status, logging = self.s.page("cloudtrail", "get_trail_status", Name=arn)
+            if status == "ok" and logging_status == "ok" and logging.get("IsLogging"):
+                kinds = management_events(selectors)
+                if kinds:
+                    trails.append((not trail.get("IsOrganizationTrail"), not trail.get("IsMultiRegionTrail"), trail["Name"], trail, kinds))
+        recorded = {}
+        for *_, trail, kinds in sorted(trails, key=lambda t: t[:3]):
+            again = sorted(kinds & set(recorded))
+            if again:
+                others = sorted({recorded[k] for k in again})
+                add("CLOUDTRAIL_DUPLICATE", {"arn": trail["TrailARN"], "type": "trail", "name": trail["Name"]},
+                    f"its {' and '.join(again)} management events are also recorded by {', '.join(others)}: this copy is "
+                    "billed at $2.00 per 100,000 events", f"aws cloudtrail get-event-selectors --region "
+                    f"{trail.get('HomeRegion', self.s.region)} --trail-name {trail['TrailARN']}")
+            for kind in kinds:
+                recorded.setdefault(kind, trail["Name"])
+
+    def orphaned_alarms(self, add):
+        """Alarms waiting for data from a resource the listing that would hold it does not: deleted, the alarm left behind."""
+        existing = {}
+        for (namespace, dimension), (service, operation) in ALARM_TARGETS.items():
+            if self.s.find(service, operation) and not self.s.blind(service, operation):
+                existing[namespace, dimension] = self.listed(service, operation)
+        for alarm in self.alarms or []:
+            stats = [alarm] if alarm.get("MetricName") else [q["MetricStat"] for q in alarm.get("Metrics", []) if q.get("MetricStat")]
+            metrics = [st if "Namespace" in st else st.get("Metric", {}) for st in stats]
+            if alarm.get("StateValue") != "INSUFFICIENT_DATA" or any(q.get("AccountId") for q in alarm.get("Metrics", [])):
+                continue
+            gone = sorted({(d["Name"], d["Value"]) for m in metrics for d in m.get("Dimensions", [])
+                           if (m.get("Namespace"), d["Name"]) in existing and d["Value"] not in existing[m["Namespace"], d["Name"]]
+                           and not re.match(r"^[a-z]{2}(-[a-z]+)+-\d\.", d["Value"])})  # a Lambda@Edge replica
+            if not gone:
+                continue
+            period = min([alarm.get("Period") or 60] + [st.get("Period") or 60 for st in stats])
+            monthly = ALARM_PRICE_MONTH["high" if period < 60 else "standard"] * max(len(metrics), 1)
+            add("ALARM_ORPHANED", {"arn": alarm["AlarmArn"], "type": "alarm", "name": alarm["AlarmName"]},
+                f"watches {', '.join(f'{k} {v}' for k, v in gone)}, which no longer exists; waiting for data since "
+                f"{str(alarm.get('StateUpdatedTimestamp', ''))[:10]}; about ${monthly:,.2f} a month",
+                f"aws cloudwatch describe-alarms {self.cli} --alarm-names {alarm['AlarmName']} "
+                '--query "MetricAlarms[].[StateValue,StateUpdatedTimestamp,Dimensions]"', monthly=monthly,
+                since=f"no data since {str(alarm.get('StateUpdatedTimestamp', ''))[:10]}")
+
+    def listed(self, service, operation):
+        """The names a listing holds, in the form alarm dimensions use."""
+        pick = {("lambda", "list_functions"): ("Functions", lambda i: [i["FunctionName"]]),
+                ("sqs", "list_queues"): ("QueueUrls", lambda u: [u.rsplit("/", 1)[-1]]),
+                ("elbv2", "describe_load_balancers"): ("LoadBalancers", lambda b: [b["LoadBalancerArn"].split(":loadbalancer/", 1)[-1]]),
+                ("stepfunctions", "list_state_machines"): ("stateMachines", lambda m: [m["stateMachineArn"]]),
+                ("apigateway", "get_rest_apis"): ("items", lambda a: [a["name"]]),
+                ("apigatewayv2", "get_apis"): ("Items", lambda a: [a["ApiId"]]),
+                ("dynamodb", "list_tables"): ("TableNames", lambda t: [t]),
+                ("sns", "list_topics"): ("Topics", lambda t: [t["TopicArn"].rsplit(":", 1)[-1]]),
+                ("kinesis", "list_streams"): ("StreamNames", lambda n: [n]),
+                ("ec2", "describe_nat_gateways"): ("NatGateways", lambda g: [] if g.get("State") in ("deleting", "deleted")
+                                                   else [g["NatGatewayId"]])}
+        key, names = pick[service, operation]
+        found = {n for item in self.s.items(service, operation, key) for n in names(item)}
+        if (service, operation) == ("kinesis", "list_streams"):
+            found |= {s["StreamName"] for s in self.s.items(service, operation, "StreamSummaries")}
+        return found
+
     def by_type(self, kind):
         return sorted((r for r in self.resources.values() if r["type"] == kind and not self.managed(r)), key=lambda r: r["name"])
+
+
+def management_events(selectors):
+    """{"read", "write"}: the management events a trail's basic or advanced event selectors record."""
+    kinds = set()
+    for selector in selectors.get("EventSelectors", []):
+        if selector.get("IncludeManagementEvents", True):
+            kinds |= {"All": {"read", "write"}, "ReadOnly": {"read"}, "WriteOnly": {"write"}}.get(selector.get("ReadWriteType", "All"), set())
+    for selector in selectors.get("AdvancedEventSelectors", []):
+        fields = {f.get("Field"): f for f in selector.get("FieldSelectors", [])}
+        if "Management" in fields.get("eventCategory", {}).get("Equals", []):
+            read_only = fields.get("readOnly", {}).get("Equals")
+            kinds |= {"read"} if read_only == ["true"] else {"write"} if read_only == ["false"] else {"read", "write"}
+    return kinds
 
 
 def tier(finding, state):
     if finding["status"] == "UNVERIFIED":
         return 0
-    if finding["rule"] in ("IDLE", "ELB_NO_TARGETS"):
+    if finding["rule"] in WASTE:
         return 5
     if finding["rule"] in CONFIGURATION:
         return 4
@@ -1359,6 +1621,7 @@ def readers(resource):
 RULE_READERS = {rule: {"sns"} for rule in RULES if rule.endswith("_NOT_OBSERVED") or rule == "ALARM_TOPIC_UNVERIFIED"}
 RULE_READERS["IDLE"] = {"resourcegroupstaggingapi", "cloudformation", "lambda", "events", "sns"}
 RULE_READERS["ELB_NO_TARGETS"] = {"elbv2"}
+RULE_READERS["ALARM_ORPHANED"] = {service for service, _ in ALARM_TARGETS.values()}
 
 
 def coverage(snapshot):
@@ -1893,7 +2156,12 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
             if route:
                 finding["detail"] += f"; {route}"
         title, why, control, harness, fix = RULES[finding["rule"]]
+        if finding["rule"] == "IDLE":
+            title = IDLE_TITLES.get(finding["type"], title)
         finding.update({"title": title, "why": why, "control": control, "harness": harness, "fix": fix})
+        if finding["rule"] in WASTE or finding["monthly"]:
+            created = res.get("created")
+            finding["since"] = finding.get("since") or (f"created {created:%Y-%m-%d}" if created else "")
         finding["stack"] = review.stacks.get(finding["arn"], "")
         finding["last_seen"] = (finding["days"][-1] if finding["days"] else snapshot.today.isoformat()
                                 if finding["rule"] in ("DLQ_HAS_MESSAGES", "ECS_UNSTABLE", "ELB_NO_HEALTHY_TARGET") else "")

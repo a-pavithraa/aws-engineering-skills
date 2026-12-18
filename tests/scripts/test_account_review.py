@@ -199,6 +199,22 @@ class Ec2Test(unittest.TestCase):
         self.assertIn("vol-root is attached to arv-old-box", render.connections(box))
 
 
+    def test_idle_says_what_is_unused_and_what_it_costs(self):
+        data = snapshot("admin")
+        inject(data, "ec2", "describe_addresses", [{"Addresses": [{"AllocationId": "eipalloc-1", "PublicIp": "52.14.0.9"}]}])
+        inject(data, "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {"InstanceId": "i-old", "State": {"Name": "stopped"}, "Tags": [{"Key": "Name", "Value": "arv-old-box"}],
+             "StateTransitionReason": "User initiated (2026-09-01 10:00:00 GMT)"}]}]}])
+        report = review.build(data)
+        idle = {f["name"]: f for f in report["findings"] if f["rule"] == "IDLE"}
+        self.assertEqual("Elastic IP not attached to anything", idle["52.14.0.9"]["title"])
+        self.assertEqual(("Instance stopped 30 days or more", "stopped 2026-09-01"),
+                         (idle["arv-old-box"]["title"], idle["arv-old-box"]["since"]))
+        self.assertEqual("$3.60 a month", render.last_failure(idle["52.14.0.9"], report["collected_at"][:10]))
+        page = render.page(report)
+        self.assertEqual(1, page.count('<option value="IDLE">'))  # one filter for the rule, whatever the titles
+        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", page)  # a long command scrolls in its step
+
 class FalseIdleTest(unittest.TestCase):
     def test_the_log_group_of_an_aws_managed_function_is_not_orphaned(self):
         data = snapshot("admin")
@@ -240,6 +256,127 @@ class LoadBalancerTest(unittest.TestCase):
         self.assertEqual(1, failing["tier"])
         self.assertIn("1 target(s), none healthy (unhealthy)", failing["detail"])
 
+
+
+def daily(series):
+    """Metric results, one value a day from 1 Dec, per label (namespace|metric|stat|name)."""
+    return [{"Label": label, "Timestamps": [f"2026-12-0{i + 1} 00:00:00+00:00" for i in range(len(values))], "Values": values}
+            for label, values in series.items()]
+
+
+class WasteTest(unittest.TestCase):
+    """Billed by the hour whether used or not."""
+    def found(self, data, rule):
+        return {f["name"]: f for f in review.build(data)["findings"] if f["rule"] == rule}
+
+    def test_a_nat_gateway_and_an_interface_endpoint_without_traffic_are_idle(self):
+        data = snapshot("admin")
+        inject(data, "ec2", "describe_nat_gateways", [{"NatGateways": [
+            {"NatGatewayId": "nat-quiet", "State": "available", "Tags": [{"Key": "Name", "Value": "arv-nat-quiet"}]},
+            {"NatGatewayId": "nat-busy", "State": "available", "Tags": [{"Key": "Name", "Value": "arv-nat-busy"}]},
+            {"NatGatewayId": "nat-gone", "State": "deleted"}]}])
+        inject(data, "ec2", "describe_vpc_endpoints", [{"VpcEndpoints": [
+            {"VpcEndpointId": "vpce-ssm", "VpcEndpointType": "Interface", "State": "Available", "VpcId": "vpc-1",
+             "ServiceName": "com.amazonaws.us-west-2.ssm", "SubnetIds": ["subnet-a", "subnet-b"]},
+            {"VpcEndpointId": "vpce-s3", "VpcEndpointType": "Gateway", "State": "Available", "VpcId": "vpc-1",
+             "ServiceName": "com.amazonaws.us-west-2.s3"}]}])
+        metrics(data, daily({"AWS/NATGateway|BytesOutToDestination|Sum|nat-busy": [5e6]}))
+        idle = self.found(data, "IDLE")
+        self.assertEqual((5, 32.85), (idle["arv-nat-quiet"]["tier"], idle["arv-nat-quiet"]["monthly"]))
+        self.assertEqual(14.6, idle["vpce-ssm"]["monthly"])
+        self.assertIn("com.amazonaws.us-west-2.ssm: 0 bytes", idle["vpce-ssm"]["detail"])
+        self.assertFalse({"arv-nat-busy", "nat-gone", "vpce-s3"} & set(idle))
+        self.assertIn("Idle NAT gateways", render.unused_groups([f for f in review.build(data)["findings"] if f.get("monthly")]))
+
+    def test_an_api_cache_nothing_hits_is_billed_for_nothing(self):
+        data = snapshot("admin")
+        inject(data, "apigateway", "get_stages", [{"item": [
+            {"stageName": "prod", "cacheClusterEnabled": True, "cacheClusterSize": "0.5"},
+            {"stageName": "live", "cacheClusterEnabled": True, "cacheClusterSize": "1.6"},
+            {"stageName": "dev", "cacheClusterEnabled": False}]}], restApiId="bt3djanzdl")
+        metrics(data, daily({"AWS/ApiGateway|CacheHitCount|Sum|arv-rest-api/live": [12.0]}))
+        [cache] = [f for f in review.build(data)["findings"] if f["rule"] == "APIGW_CACHE_UNUSED"]
+        self.assertEqual(("arv-rest-api", 4, 14.6), (cache["name"], cache["tier"], cache["monthly"]))
+        self.assertIn("stage prod: 0.5 GB cache, 0 cache hits", cache["detail"])
+        self.assertIn("Name=ApiName,Value=arv-rest-api Name=Stage,Value=prod", cache["repro"])
+
+    def test_provisioned_table_capacity_is_judged_read_and_write_apart(self):
+        data = snapshot("admin")
+        for name, mode, read, write in (("arv-desk-sessions", "PROVISIONED", 100, 50), ("arv-stream-src", "PAY_PER_REQUEST", 0, 0)):
+            data["calls"].append({"service": "dynamodb", "operation": "describe_table", "params": {"TableName": name},
+                                  "status": "ok", "pages": [{"Table": {
+                                      "TableName": name, "TableArn": f"arn:aws:dynamodb:us-west-2:111122223333:table/{name}",
+                                      "BillingModeSummary": {"BillingMode": mode},
+                                      "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}}]})
+        metrics(data, daily({"AWS/DynamoDB|ConsumedReadCapacityUnits|Sum|arv-desk-sessions": [86400 * 2.0, 86400 * 5.0],
+                         "AWS/DynamoDB|ConsumedWriteCapacityUnits|Sum|arv-desk-sessions": [86400 * 40.0]}))
+        found = self.found(data, "DDB_CAPACITY_UNUSED")
+        self.assertEqual({"arv-desk-sessions"}, set(found))
+        self.assertEqual(9.02, found["arv-desk-sessions"]["monthly"])  # 100 read units at 5 %; writes at 80 % are fine
+        self.assertIn("100 read units, busiest day averaged 5%", found["arv-desk-sessions"]["detail"])
+        self.assertNotIn("write units", found["arv-desk-sessions"]["detail"])
+
+    def test_stream_shards_beyond_the_busiest_day_and_streams_nobody_writes_to(self):
+        data = snapshot("admin")
+        data["calls"] = [c for c in data["calls"] if c["operation"] != "describe_stream_summary"]
+        for name, shards in (("arv-wide", 4), ("arv-silent", 1), ("arv-small", 1)):
+            data["calls"].append({"service": "kinesis", "operation": "describe_stream_summary", "params": {"StreamName": name},
+                                  "status": "ok", "pages": [{"StreamDescriptionSummary": {
+                                      "StreamName": name, "StreamARN": f"arn:aws:kinesis:us-west-2:111122223333:stream/{name}",
+                                      "OpenShardCount": shards, "StreamModeDetails": {"StreamMode": "PROVISIONED"}}}]})
+        metrics(data, daily({"AWS/Kinesis|IncomingBytes|Sum|arv-wide": [0.4 * review.SHARD_BYTES_DAY],
+                         "AWS/Kinesis|IncomingBytes|Sum|arv-small": [1e6]}))
+        found = self.found(data, "KINESIS_SHARDS_UNUSED")
+        self.assertEqual({"arv-wide", "arv-silent"}, set(found))
+        self.assertEqual(32.85, found["arv-wide"]["monthly"])  # 4 shards at 10 %: one carries it
+        self.assertIn("1 would carry it", found["arv-wide"]["detail"])
+        self.assertEqual(10.95, found["arv-silent"]["monthly"])
+
+    def test_a_second_trail_recording_the_same_management_events_is_billed(self):
+        data = snapshot("admin")
+        trails = {"org": {"IsOrganizationTrail": True, "IsMultiRegionTrail": True, "HomeRegion": "us-east-1"},
+                  "arv-team": {"HomeRegion": "us-west-2"}, "arv-stopped": {"HomeRegion": "us-west-2"},
+                  "arv-data-only": {"HomeRegion": "us-west-2"}}
+        arns = {n: f"arn:aws:cloudtrail:{t['HomeRegion']}:111122223333:trail/{n}" for n, t in trails.items()}
+        inject(data, "cloudtrail", "describe_trails", [{"trailList": [{"Name": n, "TrailARN": arns[n], **t} for n, t in trails.items()]}])
+        selectors = {"org": {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]},
+                     "arv-team": {"AdvancedEventSelectors": [{"FieldSelectors": [
+                         {"Field": "eventCategory", "Equals": ["Management"]}, {"Field": "readOnly", "Equals": ["false"]}]}]},
+                     "arv-stopped": {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]},
+                     "arv-data-only": {"EventSelectors": [{"IncludeManagementEvents": False, "ReadWriteType": "All"}]}}
+        for name in trails:
+            data["calls"].append({"service": "cloudtrail", "operation": "get_event_selectors", "params": {"TrailName": arns[name]},
+                                  "status": "ok", "pages": [selectors[name]]})
+            data["calls"].append({"service": "cloudtrail", "operation": "get_trail_status", "params": {"Name": arns[name]},
+                                  "status": "ok", "pages": [{"IsLogging": name != "arv-stopped"}]})
+        found = self.found(data, "CLOUDTRAIL_DUPLICATE")
+        self.assertEqual({"arv-team"}, set(found))
+        self.assertIn("its write management events are also recorded by org", found["arv-team"]["detail"])
+        self.assertEqual(4, found["arv-team"]["tier"])
+
+    def test_an_alarm_left_behind_by_a_deleted_resource(self):
+        data = snapshot("admin")
+        alarms = next(c for c in data["calls"] if c["operation"] == "describe_alarms")
+        base = {"StateValue": "INSUFFICIENT_DATA", "StateUpdatedTimestamp": "2026-08-01T00:00:00+00:00", "Period": 300,
+                "Namespace": "AWS/Lambda", "MetricName": "Errors", "AlarmActions": []}
+        for name, function in (("arv-gone-errors", "arv-deleted"), ("arv-quiet-errors", "arv-good"),
+                               ("arv-edge-errors", "us-east-1.arv-edge")):
+            alarms["pages"][0]["MetricAlarms"].append({**base, "AlarmName": name, "AlarmArn": f"arn:aws:cloudwatch:us-west-2:111122223333:alarm:{name}",
+                                                       "Dimensions": [{"Name": "FunctionName", "Value": function}]})
+        found = self.found(copy.deepcopy(data), "ALARM_ORPHANED")
+        self.assertEqual({"arv-gone-errors"}, set(found))
+        self.assertEqual((5, 0.1), (found["arv-gone-errors"]["tier"], found["arv-gone-errors"]["monthly"]))
+        self.assertIn("watches FunctionName arv-deleted, which no longer exists; waiting for data since 2026-08-01",
+                      found["arv-gone-errors"]["detail"])
+        self.assertEqual({}, self.found(deny(data, "lambda", "list_functions"), "ALARM_ORPHANED"))
+
+    def test_a_lifecycle_that_keeps_old_versions_and_unfinished_uploads(self):
+        data = snapshot("admin")
+        lifecycle = next(c for c in data["calls"] if c["operation"] == "get_bucket_lifecycle_configuration" and c["status"] == "ok")
+        lifecycle["pages"] = [{"Rules": [{"ID": "expire", "Status": "Enabled", "Expiration": {"Days": 365}}]}]
+        [gap] = self.found(data, "S3_LIFECYCLE_GAPS").values()
+        self.assertEqual("versioning enabled and no rule expires old versions; no rule aborts unfinished multipart uploads",
+                         gap["detail"])
 
 class DeliveryTest(unittest.TestCase):
     """A confirmed subscriber is a route; only the topic's delivery metrics show a message left AWS."""
@@ -1539,6 +1676,39 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(("5XXError", {"Name": "ApiName", "Value": "arv-rest"}), read["AWS/ApiGateway|5XXError|Sum|arv-rest"])
         self.assertEqual(("5xx", {"Name": "ApiId", "Value": "h1"}), read["AWS/ApiGateway|5XXError|Sum|arv-http"])
 
+    def test_hourly_billed_resources_are_read_with_the_dimensions_their_metrics_need(self):
+        c = self.collector(None)
+        record = lambda operation, key, items, **params: {"service": "x", "operation": operation, "params": params,
+                                                          "status": "ok", "pages": [{key: items}]}
+        c.calls = [record("get_rest_apis", "items", [{"id": "r1", "name": "shop"}]),
+                   record("get_stages", "item", [{"stageName": "prod", "cacheClusterEnabled": True},
+                                                 {"stageName": "dev"}], restApiId="r1"),
+                   record("describe_nat_gateways", "NatGateways", [{"NatGatewayId": "nat-1", "State": "available"},
+                                                                    {"NatGatewayId": "nat-2", "State": "deleted"}]),
+                   record("describe_vpc_endpoints", "VpcEndpoints", [
+                       {"VpcEndpointId": "vpce-1", "VpcEndpointType": "Interface", "State": "Available", "VpcId": "vpc-1",
+                        "ServiceName": "com.amazonaws.us-west-2.ssm"},
+                       {"VpcEndpointId": "vpce-2", "VpcEndpointType": "Gateway", "State": "Available"}])]
+        for call in c.calls:
+            call["service"] = {"get_rest_apis": "apigateway", "get_stages": "apigateway"}.get(call["operation"], "ec2")
+        wanted = {w[3]: w[4] for w in c.waste_metrics()}
+        self.assertEqual({"shop/prod", "nat-1", "vpce-1"}, set(wanted))
+        self.assertEqual([{"Name": "ApiName", "Value": "shop"}, {"Name": "Stage", "Value": "prod"}], wanted["shop/prod"])
+        self.assertEqual(["Endpoint Type", "Service Name", "VPC Endpoint Id", "VPC Id"], [d["Name"] for d in wanted["vpce-1"]])
+        self.assertEqual("Interface", wanted["vpce-1"][0]["Value"])
+
+    def test_a_multi_region_trail_is_asked_in_its_home_region(self):
+        asked = []
+
+        class Session:
+            def client(self, service, region_name, config):
+                asked.append((service, region_name))
+                return FakeClient(response={"IsLogging": True})
+        c = collect.Collector(session=Session(), region="us-west-2", now=None)
+        record = c.call("cloudtrail", "get_trail_status", home="us-east-1", Name="arn:aws:cloudtrail:us-east-1:1:trail/org")
+        self.assertEqual([("cloudtrail", "us-east-1")], asked)
+        self.assertEqual({"Name": "arn:aws:cloudtrail:us-east-1:1:trail/org"}, record["params"])  # home is not a parameter
+
     def test_legacy_eu_buckets_are_in_eu_west_1(self):
         self.assertEqual(["us-east-1", "eu-west-1", "ap-south-1"],
                          [collect.bucket_region(c) for c in (None, "EU", "ap-south-1")])
@@ -1589,6 +1759,27 @@ class CollectTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(0, collect.list_regions(session))
         self.assertIn("s3: buckets not listed (AccessDenied)", out.getvalue())
+
+    def test_a_region_holding_only_a_nat_gateway_is_listed(self):
+        class Client:
+            def __init__(self, region):
+                self.region = region
+
+            def __getattr__(self, operation):
+                if operation == "describe_regions":
+                    return lambda **params: {"Regions": [{"RegionName": "us-east-1"}, {"RegionName": "ap-south-1"}]}
+                if operation == "describe_nat_gateways" and self.region == "ap-south-1":
+                    return lambda **params: {"NatGateways": [{"NatGatewayId": "nat-forgotten"}]}
+                return lambda **params: {}
+
+        session = SimpleNamespace(client=lambda service, region_name=None: Client(region_name), get_available_regions=lambda s: [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            collect.list_regions(session)
+        header, *rows = out.getvalue().splitlines()
+        self.assertIn("nat", header.split())
+        self.assertEqual(["ap-south-1"], [r.split()[0] for r in rows if not r.startswith("Regions not listed")])
+        self.assertEqual("1", rows[0].split()[header.split().index("nat")])
 
     def test_response_metadata_is_dropped(self):
         record = self.collector(FakeClient(response={"Policy": "{}"})).call("lambda", "get_policy", FunctionName="f")

@@ -18,10 +18,12 @@ TIERS = {
     2: ("Nobody would be alerted", "Running with traffic; a failure would go unnoticed."),
     3: ("Failed, alarm routed", "Failed in the review window, and an alert route exists. Whether an alert reached someone for this failure is not verified: check someone acted on it."),
     4: ("Configuration", "Costs money or hides problems; not urgent."),
-    5: ("Idle", "No traffic, no trigger, no stack. Confirm with the owner before deleting."),
+    5: ("Idle", "Paid for and unused: no traffic, nothing attached, stopped, or left behind. Confirm with the owner before deleting."),
     0: ("Can't check", "This caller cannot read what decides these. They are not passes."),
 }
 ORDER = (1, 2, 3, 4, 5, 0)
+# review.WASTE, with what one finding counts: tier 5, cleanup candidates
+WASTE = {"IDLE": "idle resource", "ELB_NO_TARGETS": "load balancer", "ALARM_ORPHANED": "alarm"}
 FAILURES = {"LAMBDA_ERRORS", "LAMBDA_THROTTLES", "SQS_MESSAGE_AGE", "DLQ_HAS_MESSAGES", "ECS_UNSTABLE", "ELB_NO_HEALTHY_TARGET",
             "EVENTS_FAILED", "CONNECT_FAILURES", "SFN_FAILED", "APIGW_5XX", "STREAM_ITERATOR_AGE"}
 
@@ -59,6 +61,12 @@ ACTIONS = {
     "LAMBDA_PC_UNUSED": "Cut provisioned concurrency nobody uses",
     "ELB_NO_HEALTHY_TARGET": "Fix load balancers whose targets are all unhealthy",
     "ELB_NO_TARGETS": "Delete load balancers with nothing behind them",
+    "ALARM_ORPHANED": "Delete alarms on resources that are gone",
+    "APIGW_CACHE_UNUSED": "Turn off API caches nothing hits",
+    "DDB_CAPACITY_UNUSED": "Cut table capacity nobody uses",
+    "KINESIS_SHARDS_UNUSED": "Cut stream shards nobody uses",
+    "CLOUDTRAIL_DUPLICATE": "Stop paying for a second copy of management events",
+    "S3_LIFECYCLE_GAPS": "Expire old versions and unfinished uploads",
     "LAMBDA_TRACING": "Turn on tracing",
     "IDLE": "Confirm and delete idle resources",
     "ALARM_TOPIC_UNVERIFIED": "Ask who receives these alarm topics",
@@ -67,7 +75,9 @@ ACTIONS = {
 TYPE_NAMES = {"function": "function", "queue": "queue", "topic": "topic", "log_group": "log group", "bucket": "bucket",
               "cluster": "ECS cluster", "service": "ECS service", "outside": "trigger", "load_balancer": "load balancer",
               "instance": "EC2 instance", "volume": "EBS volume", "address": "Elastic IP", "event_rule": "EventBridge rule",
-              "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API"}
+              "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API", "table": "DynamoDB table",
+              "stream": "Kinesis stream", "nat_gateway": "NAT gateway", "vpc_endpoint": "interface endpoint", "trail": "trail",
+              "alarm": "alarm"}
 PAGE = {"resources": 8, "workloads": 10, "findings": 25, "table": 15}  # items per page in the browser
 ALONE = "Not connected to anything"  # review.STANDALONE
 # edge kind -> (label on the arrow, verb in the sentence below the drawing)
@@ -80,7 +90,7 @@ SEVERITY_CLASS = {"Critical": "t1", "High": "t2", "Medium": "t3", "Low": "t4"}
 
 CSS = """
 :root{--paper:#eef2f1;--sheet:#fff;--ink:#14212b;--muted:#596872;--line:#d3dbde;--act:#0e5e6f;--wash:#f6f8f8;
---t1:#c21f32;--t2:#d9622b;--t3:#b7871a;--t4:#44718f;--t5:#6e8b57;--t0:#6b777d;--none:#a9b4b9;
+--t1:#c21f32;--t2:#d9622b;--t3:#b7871a;--t4:#44718f;--t5:#8a7a63;--t0:#6b777d;--none:#a9b4b9;
 --head:"Bahnschrift","DIN Alternate","DIN 2014","Barlow Semi Condensed","Arial Narrow",sans-serif;
 --body:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;--mono:"Cascadia Mono",Consolas,ui-monospace,monospace}
 *{box-sizing:border-box}html{background:var(--paper)}
@@ -122,7 +132,7 @@ dl.read dt{font:600 15px/1.4 var(--head)}dl.read dd{margin:0}
 .meter{height:10px;background:#dfe6e8;border-radius:2px;display:flex;overflow:hidden}.meter i{display:block;height:100%}
 .ratio{font:500 14px var(--head);white-space:nowrap;text-align:right}
 .keys{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--muted);margin:6px 0 0}
-table{width:100%;border-collapse:collapse;background:var(--sheet);border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;background:var(--sheet);border:1px solid var(--line)}table.fixed{table-layout:fixed}
 th,td{text-align:left;vertical-align:top;padding:9px 10px;border-top:1px solid var(--line)}
 th{font:500 13px var(--head);color:var(--muted);background:var(--wash)}
 td.name{word-break:break-all;min-width:160px}
@@ -130,7 +140,7 @@ code{font:12.5px/1.45 var(--mono);word-break:break-all}
 .pill{display:inline-block;font-size:12px;line-height:18px;border-radius:9px;padding:0 8px;margin:2px 4px 2px 0;
 background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .pill.t1{border-color:var(--t1);color:var(--t1)}.pill.t2{border-color:var(--t2);color:#a6461a}.pill.t3{border-color:var(--t3);color:#806008}
-.pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#55703f}.pill.t0{border-color:var(--t0);color:var(--t0)}
+.pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#6b5d48}.pill.t0{border-color:var(--t0);color:var(--t0)}
 .pill.recent{background:#fff3df;border-color:#e6b467}
 .cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap,.cell.gap a{color:#a6461a;font-weight:600}
 .cell.unknown{color:var(--t0)}.cell.na{color:var(--muted)}
@@ -174,7 +184,7 @@ details.task>summary{grid-template-columns:8px 10px minmax(0,1fr) auto}
 details.task[open]>summary,details.wl[open]>summary{border-bottom:1px solid var(--line)}
 .aside{display:grid;gap:2px;justify-items:start}
 .body{padding:6px 18px 18px}.body>p{max-width:62em}
-.steps{display:grid;grid-template-columns:1fr 1fr;gap:12px 20px;margin:14px 0}
+.steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;margin:14px 0}
 .step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
 details.change>summary{cursor:pointer;color:var(--act);margin:2px 0}
 .cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;white-space:nowrap;overflow-x:auto;padding-bottom:3px}.cmdline code span{display:inline}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
@@ -230,7 +240,7 @@ background:var(--sheet);border-left:1px solid var(--line);box-shadow:-6px 0 18px
 #annotate{position:absolute;z-index:29;padding:3px 10px;box-shadow:0 4px 12px rgba(20,33,43,.2)}
 .ap-head{display:flex;align-items:center;gap:9px;padding:14px 16px;border-bottom:1px solid var(--line)}
 .ap-head h2{font:600 18px var(--head);margin:0;flex:1}.ap-head .ap-live{flex:none}
-.ap-live{width:9px;height:9px;border-radius:50%;background:var(--none)}.ap-live.on{background:var(--t5)}.ap-live.idle{background:var(--t3)}.ap-live.off{background:var(--t1)}
+.ap-live{width:9px;height:9px;border-radius:50%;background:var(--none)}.ap-live.on{background:#55703f}.ap-live.idle{background:var(--t3)}.ap-live.off{background:var(--t1)}
 .ap-state{flex:1 1 100%;order:3;margin-top:-4px}.ap-head{flex-wrap:wrap}
 .ap-log{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;background:var(--wash)}
 .ap-empty{color:var(--muted);font-size:13px;margin:0}
@@ -742,7 +752,11 @@ def dot(tier):
 
 
 def last_failure(f, today):
-    """The date and its age, so a failure from months ago is not read as current."""
+    """The date and its age, so a failure from months ago is not read as current; for waste, what it costs and since when."""
+    if f.get("monthly") and f["rule"] not in FAILURES:
+        return f'{money(f["monthly"])} a month' + (f'<br>{esc(f["since"])}' if f.get("since") else "")
+    if f.get("since"):
+        return esc(f["since"])
     if f["rule"] not in FAILURES or not f.get("last_seen"):
         return ""
     gap = (date.fromisoformat(today) - date.fromisoformat(f["last_seen"][:10])).days
@@ -1013,7 +1027,7 @@ def tally(by_tier):
 def idle_counts(open_):
     """Tier 5 in resources, the one count every panel uses, and how it splits into its two rules."""
     resources = len({f["arn"] for f in open_ if f["tier"] == 5})
-    rules = {rule: sum(1 for f in open_ if f["rule"] == rule) for rule in ("IDLE", "ELB_NO_TARGETS")}
+    rules = {rule: sum(1 for f in open_ if f["rule"] == rule and f["tier"] == 5) for rule in WASTE}
     return resources, rules
 
 
@@ -1297,7 +1311,7 @@ def action_section(rule, items, open_=False):
 <div class="steps"><div class="step"><h4>Check (read-only)</h4><p>Confirm it on {esc(first['name'])} before changing anything.</p>
 {command("", first["repro"], True)}</div>
 <div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div></div>
-<table><thead><tr><th>Resource</th><th>Workload</th><th>Likely owner</th><th style="width:50%">Commands</th></tr></thead>
+<table class="fixed"><thead><tr><th style="width:28%">Resource</th><th style="width:11%">Workload</th><th style="width:11%">Likely owner</th><th style="width:50%">Commands</th></tr></thead>
 <tbody{paged(PAGE['resources'], len(items))}>{"".join(row(f) for f in items)}</tbody></table></div></details>"""
 
 
@@ -1474,7 +1488,12 @@ UNUSED = {("IDLE", "volume"): "Unattached EBS volumes", ("IDLE", "address"): "Un
           ("IDLE", "instance"): "Instances stopped 30 days or more", ("IDLE", "load_balancer"): "Idle load balancers",
           ("IDLE", "function"): "Idle functions with provisioned concurrency",
           ("ELB_NO_TARGETS", "load_balancer"): "Load balancers with nothing behind them",
-          ("LAMBDA_PC_UNUSED", "function"): "Provisioned concurrency mostly unused"}
+          ("LAMBDA_PC_UNUSED", "function"): "Provisioned concurrency mostly unused",
+          ("IDLE", "nat_gateway"): "Idle NAT gateways", ("IDLE", "vpc_endpoint"): "Idle interface endpoints",
+          ("ALARM_ORPHANED", "alarm"): "Alarms on resources that are gone",
+          ("APIGW_CACHE_UNUSED", "api"): "API caches nothing hits",
+          ("DDB_CAPACITY_UNUSED", "table"): "Table capacity mostly unused",
+          ("KINESIS_SHARDS_UNUSED", "stream"): "Stream shards mostly unused"}
 
 
 def unused_by_kind(priced):
@@ -1558,18 +1577,17 @@ def cost_panel(cost, report):
     priced = sorted((f for f in open_ if f.get("monthly")), key=lambda f: (-f["monthly"], f["name"]))
     unused_html = (f'<p class="lead">About {money(sum(f["monthly"] for f in priced))} a month, estimated at us-east-1 prices, '
                    'grouped by kind, costliest first.</p>' + unused_groups(priced) if priced else "")
-    split = "; ".join(x for x in (
-        by_rule["IDLE"] and f'{plural(by_rule["IDLE"], "idle resource")} in <a href="#a-{esc(anchor("IDLE"))}">{esc(ACTIONS["IDLE"])}</a>',
-        by_rule["ELB_NO_TARGETS"] and f'{plural(by_rule["ELB_NO_TARGETS"], "load balancer")} in '
-                                      f'<a href="#a-{esc(anchor("ELB_NO_TARGETS"))}">{esc(ACTIONS["ELB_NO_TARGETS"])}</a>') if x)
+    split = "; ".join(f'{plural(n, WASTE[rule])} in <a href="#a-{esc(anchor(rule))}">{esc(ACTIONS[rule])}</a>'
+                      for rule, n in by_rule.items() if n)
     return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">
 <h2>Spend in this region</h2>{spend_html}
 <h2>Savings AWS recommends</h2>{hub_html}
 <h2>Log storage</h2>{logs_html}
 <h2>Paid for, maybe unused</h2>{unused_html}<p class="lead">{f'{idle} idle or empty: {split}.' if idle else "No idle resource found."}
-Reviewed here: idle functions, queues, services and load balancers, unused provisioned concurrency, instances stopped for
-30 days or more, unattached EBS volumes and unused Elastic IPs. Instance and database rightsizing and NAT gateways: Cost
-Optimization Hub.</p></section>"""
+Reviewed here: idle functions, queues, services, load balancers, NAT gateways and interface endpoints; unused provisioned
+concurrency, table capacity and stream shards; API caches nothing hits; alarms on deleted resources; instances stopped for
+30 days or more, unattached EBS volumes and unused Elastic IPs. Instance and database rightsizing: Cost Optimization
+Hub.</p></section>"""
 
 
 def security_panel(security):
@@ -1716,7 +1734,8 @@ def findings_panel(open_, today, report):
                        for (value, label), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][1])))
     kinds, owners = {}, {}
     for f in open_:
-        kinds[f["rule"], f["title"]] = kinds.get((f["rule"], f["title"]), 0) + 1
+        label = report["rules"][f["rule"]]["title"]  # IDLE titles differ by type: one option for the rule
+        kinds[f["rule"], label] = kinds.get((f["rule"], label), 0) + 1
         owners[f["owner"], f["owner"]] = owners.get((f["owner"], f["owner"]), 0) + 1
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
@@ -1738,7 +1757,7 @@ draft in this page until you copy the baseline and save it as baseline.json next
 <p class="small">Fills drafts in every row the filters show, on all pages. A row that already has a decision keeps it,
 and a row with no owner is skipped. Nothing is saved until you copy the baseline.</p></div>
 <div class="rows"><div class="rowhead" aria-hidden="true"><span></span><span></span><span>Finding</span><span>Resource</span>
-<span>Last failure</span><span>Likely owner</span><span>Decision</span></div>
+<span>Last failure or cost</span><span>Likely owner</span><span>Decision</span></div>
 <div id="rows"{paged(PAGE['findings'], len(open_))}>{rows}</div></div>
 {'' if open_ else '<p class="none">No open findings.</p>'}
 <script type="application/json" id="finding-index">{index}</script></section>"""
