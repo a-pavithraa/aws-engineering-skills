@@ -791,6 +791,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([("question", "Did a retry finish it?", self.finding["title"]), ("fix", "", self.finding["title"])],
                          [(i["intent"], i["note"], i["title"]) for i in message["items"]])
         self.assertEqual(entry["seq"], self.conversation()["seen"])  # the page shows it as seen
+        # the agent runs this from the project, not the skill folder
+        self.assertTrue(out["reply"].startswith(f'python "{Path(serve.__file__).resolve()}" reply "{out["report"]}" --to '))
         self.assertEqual(3, self.poll()[0])  # read once; the next poll waits for something new
         with contextlib.redirect_stdout(io.StringIO()):
             serve.main(["reply", str(self.report), "--text", "It retried and failed.", "--to", str(entry["seq"])])
@@ -849,6 +851,22 @@ class ServeTest(unittest.TestCase):
         for container in re.findall(r'(?:<li|<details class="task fold"[^>]*?|<div class="first-step") data-finding="([^"]*)"', page):
             rule, _, arn = html.unescape(container).partition(" ")
             self.assertIn((rule, arn), serve.findings_in(page))
+
+    def test_the_server_knows_each_finding_row_from_the_page_index_and_refuses_a_page_without_one(self):
+        built = review.build(snapshot("admin"))
+        built["findings"][0]["title"] = 'a </script> "b" & c'
+        page = render.page(built)
+        rows = {(html.unescape(r), html.unescape(a)) for r, a in
+                re.findall(r'<details class="row fold"[^>]* data-id="([^"]*)" data-resource="([^"]*)"', page)}
+        known = serve.findings_in(page)
+        self.assertEqual(rows, set(known))
+        first = built["findings"][0]
+        self.assertEqual('a </script> "b" & c', known[first["rule"], first["arn"]])
+
+        self.report.write_text(page.replace('id="finding-index"', 'id="other"'), encoding="utf-8")
+        status, body = self.request("/send", {"text": "", "items": [self.ask()]})
+        self.assertEqual(400, status)
+        self.assertIn("render it again", body)
 
     def test_only_the_page_may_send_and_only_about_findings_in_the_report(self):
         good = {"text": "", "items": [self.ask()]}
@@ -937,14 +955,40 @@ class BriefTest(unittest.TestCase):
                 brief = json.loads((FIXTURE / "notes" / f"{name}.json").read_text(encoding="utf-8"))
                 report = review.build(snapshot(name), brief=brief)
                 page = render.page(report)
-                self.assertEqual(3, page.count('<div class="concl"'))
+                self.assertEqual(3, page.count('<details class="concl fold"'))
+                # the first conclusion is open, the rest fold to a line; a check scrolls in the shared command box
+                self.assertEqual(1, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                self.assertEqual(3, page.count('<dt>Check</dt><dd><div class="cmdline">'))
                 for decision in brief["decisions"]:
                     for cite in decision["cites"]:
                         self.assertIn(f'id="f-{html.escape(render.anchor(cite.replace(" ", "", 1)))}"', page)
-                    self.assertIn(f'<span class="k">Done when</span>{html.escape(decision["verify"])}', page)
-                self.assertIn('<span class="k">If</span>The queue is empty: reconcile the original three anyway.', page)
+                    self.assertIn(f'<dt>Done when</dt><dd>{html.escape(decision["verify"])}</dd>', page)
+                    self.assertEqual(len(decision["cites"]), page.split(html.escape(decision["title"]), 1)[1]
+                                     .split("</details>", 1)[0].count('<a class="chip"'))
+                self.assertIn('<dt>If</dt><dd><b>The queue is empty:</b> reconcile the original three anyway.', page)
                 self.assertEqual([f["tier"] for f in review.build(snapshot(name))["findings"]],
                                  [f["tier"] for f in report["findings"]])
+
+    def test_start_here_says_what_was_not_read_before_any_conclusion(self):
+        for name, denied in (("admin", None), ("client_shaped", "8 kinds of call denied")):
+            with self.subTest(name=name):
+                report = review.build(snapshot(name))
+                start = render.page(report).split('id="start"', 1)[1]
+                banner = start.split('<p class="partial">', 1)[1].split("</p>", 1)[0]
+                self.assertLess(start.index('<p class="partial">'), start.index("Do these first"))
+                spend = 'Spend not read (<a href="#cost">needs --cost</a>)'
+                if report["cost"]["spend"]["status"] == "not collected":
+                    self.assertIn(spend, banner)
+                else:
+                    self.assertNotIn("Spend", banner)
+                self.assertIn("No security scan imported", banner)
+                if denied:
+                    self.assertIn(f'{denied} (<a href="#blind">what is hidden</a>)', banner)
+                else:
+                    self.assertNotIn("denied", banner)
+        report = review.build(snapshot("admin"))
+        report["cost"]["spend"]["status"], report["security"]["status"] = "ok", "ok"
+        self.assertEqual("", render.partial_view(report))
 
     def test_bad_decisions_are_refused(self):
         plain = review.build(snapshot("admin"))

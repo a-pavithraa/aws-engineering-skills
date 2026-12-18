@@ -19,7 +19,6 @@ come from the page itself (Host and Origin checked). Nothing here calls AWS.
 """
 
 import argparse
-import html
 import json
 import re
 import secrets
@@ -60,9 +59,11 @@ def listening(report):
 
 
 def findings_in(page):
-    """{(rule, ARN): title} of every finding row in the report, as the page's attributes and summary give them."""
-    rows = re.findall(r'class="row fold"[^>]*data-id="([^"]*)" data-resource="([^"]*)"[^>]*>\s*<summary>[^\n]*?<b>([^<]*)</b>', page)
-    return {(html.unescape(rule), html.unescape(arn)): html.unescape(title) for rule, arn, title in rows}
+    """{(rule, ARN): title} of every finding row in the report, from the index render.py writes beside the rows."""
+    index = re.search(r'<script type="application/json" id="finding-index">(.*?)</script>', page, re.DOTALL)
+    if not index:
+        raise ValueError("this report has no finding index: render it again with this release's review.py")
+    return {(rule, arn): title for rule, arn, title in json.loads(index.group(1))}
 
 
 def check_item(item, known):
@@ -273,7 +274,8 @@ def wait(talk, deadline, every):
         messages = [e for e in talk.entries() if e["from"] == "owner" and e["seq"] > seen]
         if messages:
             print(json.dumps({"report": str(talk.report), "messages": messages,
-                              "reply": f'serve.py reply "{talk.report}" --to {messages[-1]["seq"]} --file ANSWER.md'},
+                              "reply": f'python "{Path(__file__).resolve()}" reply "{talk.report}" '
+                                       f'--to {messages[-1]["seq"]} --file ANSWER.md'},
                              indent=1, sort_keys=True))
             talk.read.write_text(str(messages[-1]["seq"]), encoding="utf-8")
             return 0
