@@ -108,6 +108,12 @@ table.summary{border:0;background:none;margin:0 0 14px;font-variant-numeric:tabu
 cursor:pointer;display:flex;gap:8px;align-items:center}.summary tbody th button:hover{text-decoration:underline}
 .summary tr.t1 th{font-weight:600}.summary tr.t1 td.num{color:var(--t1)}
 h1{font:600 clamp(24px,2.6vw,30px)/1.15 var(--head);letter-spacing:-.005em;margin:4px 0 4px}
+.status{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;font:400 15px/1.45 var(--body)}
+.status button[data-tier]{border:0;background:none;padding:0;font:inherit;color:var(--ink);cursor:pointer;display:inline-flex;gap:8px;
+align-items:baseline;text-align:left}.status button[data-tier] .sw{flex:none;align-self:center}
+.status button[data-tier]:hover{text-decoration:underline}.status button[data-tier="1"]{font-weight:600}.status-detail{margin:4px 0 0}
+.brief p.uncited{max-width:none;margin:4px 0 10px;padding:8px 14px;border-left:3px solid var(--t1);background:var(--sheet)}
+#findings .triage{margin-bottom:14px}.lower{margin:14px 0 4px;color:var(--muted)}.lower b{color:var(--ink)}
 .triage{display:block;width:100%;height:22px;border-radius:3px;overflow:hidden}
 .sw{width:11px;height:11px;border-radius:2px;display:inline-block;flex:none}
 nav.tabs{display:flex;gap:0 4px;overflow-x:auto;scrollbar-width:thin}
@@ -352,6 +358,8 @@ document.querySelectorAll('.expand-all').forEach(b => {
   b.addEventListener('click', () => { const open = !all.every(d => d.open); all.forEach(d => { d.open = open; }); label(); });
   all.forEach(d => d.addEventListener('toggle', label));
 });
+// conclusions start folded; a printed report must still carry their evidence
+addEventListener('beforeprint', () => document.querySelectorAll('details.concl').forEach(d => { d.open = true; }));
 
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
@@ -1050,27 +1058,30 @@ def named_link(f):
     return f'<a href="#{esc(target)}">{esc(text)}</a>'
 
 
-def verdict(open_, report):
-    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources).
+def tier_phrase(report, tier):
+    """Resources in a tier and the verdict's words for them, deferred ones named.
 
-    The status counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
+    Counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
     """
-    def resources(tier, deferred=False):
-        return len({f["arn"] for f in report["findings"] if f["tier"] == tier and (not deferred or f.get("baselined"))})
+    found = {f["arn"] for f in report["findings"] if f["tier"] == tier}
+    deferred = len({f["arn"] for f in report["findings"] if f["tier"] == tier and f.get("baselined")})
+    words = {1: f"{plural(len(found), 'resource')} failing, nobody alerted",
+             2: f"{plural(len(found), 'running resource')} with no alarm",
+             3: f"{plural(len(found), 'resource')} failing; an alert route exists, delivery not verified"}.get(tier, "")
+    return len(found), words + (f" ({deferred} deferred by a decision)" if deferred else "")
 
-    def counted(tier, text):
-        deferred = resources(tier, deferred=True)
-        return text + (f" ({deferred} deferred by a decision)" if deferred else "")
 
-    one, two, three = resources(1), resources(2), resources(3)
-    unreadable, unverified = len(report.get("coverage", [])), resources(0)
+def verdict(open_, report):
+    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources)."""
+    (one, one_text), (two, two_text), (three, three_text) = (tier_phrase(report, t) for t in (1, 2, 3))
+    unreadable, unverified = len(report.get("coverage", [])), tier_phrase(report, 0)[0]
     today = report["collected_at"][:10]
     if one:
-        head = counted(1, f"{plural(one, 'resource')} failing, nobody alerted")
+        head = one_text
     elif three:
-        head = counted(3, f"{plural(three, 'resource')} failing; an alert route exists, delivery not verified")
+        head = three_text
     elif two:
-        head = counted(2, f"No failures, but {plural(two, 'running resource')} with no alarm")
+        head = f"No failures, but {two_text}"
     elif unreadable or unverified:
         head = ("No failures seen, but this review could not read everything: "
                 + " and ".join(part for part in (plural(unreadable, "API operation") + " unreadable" if unreadable else "",
@@ -1104,15 +1115,29 @@ def caller_kind(arn):
     return "an IAM user" if kind.startswith("user/") else "an IAM identity"
 
 
+def status_line(open_, report):
+    """Under the title: the verdict's words for tiers 1 to 3, each filtering All findings, and the latest failure."""
+    head, last, earlier = verdict(open_, report)
+    items = [(t, words) for t in (1, 2, 3) for n, words in [tier_phrase(report, t)] if n]
+    if not items:
+        return f'<p class="status"><b>{esc(head)}</b></p>'
+    resources = len({f["arn"] for f in open_ if f["tier"] == 1})
+    quote = text(f"{head}. On {plural(resources, 'resource')}. {last}")
+    parts = "".join(
+        f'<button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</button>'
+        + (ask_why(quote) if t == 1 else "") for t, words in items)
+    detail = " ".join(x for x in (last, earlier) if x)
+    return f'<p class="status">{parts}</p>' + (f'<p class="small status-detail">{detail}</p>' if detail else "")
+
+
 def summary_table(open_, report, counts):
-    """Under the title: open findings by harm, each row filtering All findings, then resources nobody owns."""
+    """Atop All findings: open findings by harm, each row filtering the list, then resources nobody owns."""
     head, last, earlier = verdict(open_, report)
     resources = {t: len({f["arn"] for f in open_ if f["tier"] == t}) for t in ORDER}
     notes = {1: f"On {plural(resources[1], 'resource')}. {last}".strip(), 2: f"{esc(TIERS[2][1])} {earlier}".strip()}
     rows = "".join(
         f'<tr class="t{t}"><th><button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>'
-        f'{esc(TIERS[t][0])}</button></th><td class="num">{counts[t]}</td><td>{notes.get(t) or esc(TIERS[t][1])}'
-        f'{ask_why(text(head + ". " + notes[1])) if t == 1 else ""}</td></tr>'
+        f'{esc(TIERS[t][0])}</button></th><td class="num">{counts[t]}</td><td>{notes.get(t) or esc(TIERS[t][1])}</td></tr>'
         for t in ORDER if counts[t])
     unknown, total = report["owners"].get("unknown", 0), sum(report["resources"].values())
     if unknown:
@@ -1169,16 +1194,36 @@ def partial_view(report):
             '<span class="small">Unread checks are not passes.</span></p>')
 
 
-def brief_panel(report, rules):
+def owner_question(brief):
+    return (f'<div class="owner-q"><b>Question for the owner:</b> {esc(brief["question"]["text"])}</div>'
+            if brief and brief["question"] else "")
+
+
+def uncited(open_, decisions):
+    """Under the conclusions: failing resources nobody is alerted about that no conclusion cites, so none is hidden."""
+    cited = {c.split(" ", 1)[1] for d in decisions for c in d["cites"]}
+    missed = {}
+    for f in sorted(open_, key=lambda f: (f["rule"] not in FAILURES, f["name"])):  # link the failure, not its missing alarm
+        if f["tier"] == 1 and f["arn"] not in cited:
+            missed.setdefault(f["arn"], f)
+    if not missed:
+        return ""
+    links = ", ".join(f'<a href="#f-{esc(anchor(f["rule"] + f["arn"]))}">{esc(f["name"])}</a>'
+                      for f in sorted(missed.values(), key=lambda f: f["name"]))
+    return (f'<p class="uncited">{plural(len(missed), "more resource")} failing, nobody alerted, not in these '
+            f'conclusions: {links}</p>')
+
+
+def brief_panel(report, rules, open_):
     """The agent's reply, on the first page the owner sees: labelled as its interpretation, linked to its evidence."""
     brief = report.get("brief")
-    if not brief:
+    if not brief or not brief["decisions"]:
         return ""
     author = (brief["decisions"][0]["author"] if brief["decisions"] else (brief["question"] or {}).get("author", ""))
     tiers = {f["rule"] + " " + f["arn"]: f["tier"] for f in report["findings"]}
     rank = {t: i for i, t in enumerate(ORDER)}
     items = ""
-    for i, d in enumerate(brief["decisions"]):
+    for d in brief["decisions"]:
         chips = "".join(f'<a class="chip" href="#f-{esc(anchor(c.replace(" ", "", 1)))}">{esc(rules[c.split(" ", 1)[0]]["title"].lower())}'
                         f' ({esc(c.split(" ", 1)[1].rsplit(":", 1)[-1].rsplit("/", 1)[-1])})</a>' for c in d["cites"])
         rows = [(label, esc(d[key])) for key, label in (("observed", "Seen"), ("matters", "Impact"), ("unknown", "Unknown"))
@@ -1188,7 +1233,7 @@ def brief_panel(report, rules):
         rows += [("Done when", esc(d["verify"]))] if d.get("verify") else []
         fields = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows)
         worst = min((tiers[c] for c in d["cites"] if c in tiers), key=rank.get, default=None)
-        items += (f'<details class="concl fold" data-finding="{esc(d["cites"][0])}"{" open" if i == 0 else ""}>'
+        items += (f'<details class="concl fold" data-finding="{esc(d["cites"][0])}">'
                   f'<summary>{dot(worst)}<h3>{esc(d["title"])}</h3><span class="preview">{esc(d["observed"])}</span>'
                   f'<span class="small">{plural(len(d["cites"]), "finding")}</span></summary><dl class="kv">{fields}</dl>'
                   f'<div class="evidence"><span class="small">Evidence:</span>{chips}<a class="small" href="#f-'
@@ -1196,11 +1241,20 @@ def brief_panel(report, rules):
                   f'{ask_why(d["title"] + ". " + d["observed"], d["cites"][0])}</div></details>')
     count = len(brief["decisions"])
     expand = '<button class="btn expand-all" type="button" hidden>Expand all</button>' if count > 1 else ""
-    question = (f'<div class="owner-q"><b>Question for the owner:</b> {esc(brief["question"]["text"])}</div>'
-                if brief["question"] else "")
     return (f'<section class="brief" aria-labelledby="brief-h"><div class="brief-head"><h2 id="brief-h">What the agent '
             f'concluded</h2><span class="small">{plural(count, "conclusion")} · written by {esc(author)} from the findings '
-            f'they cite</span>{expand}</div>{items}{question}</section>')
+            f'they cite</span>{expand}</div>{items}{uncited(open_, brief["decisions"])}{owner_question(brief)}</section>')
+
+
+def lower_priority(open_):
+    """One line for what is not urgent, so the list above stays the only priority list."""
+    counts = [(n, TIERS[t][0].lower()) for t in (4, 5, 0) for n in [sum(1 for f in open_ if f["tier"] == t)] if n]
+    if not counts:
+        return ""
+    paid = sum(f.get("monthly") or 0 for f in open_)
+    return (f'<p class="lower"><b>Lower priority:</b> {", ".join(f"{n} {label}" for n, label in counts)}'
+            f'{f"; about {money(paid)} a month paid for what may be unused" if paid else ""}. '
+            '<a href="#cost">Cost</a> · <a href="#findings">All findings</a></p>')
 
 
 def overview(open_, report, todo, workloads):
@@ -1231,9 +1285,14 @@ def overview(open_, report, todo, workloads):
             ("Idle or empty", idle_counts(open_)[0], sum(counts.values()), "var(--t5)")]
     meters = "".join(f'<div>{esc(label)}</div><div class="meter"><i style="width:{100 * n / (m or 1):.2f}%;background:{c}"></i></div>'
                      f'<div class="ratio">{n} of {m}</div>' for label, n, m, c in rows if m)
+    brief = report.get("brief")
+    # One priority list: the agent's conclusions when it wrote any, else the report's own, never both
+    priorities = (brief_panel(report, report["rules"], open_) if brief and brief["decisions"] else
+                  f'<section class="first-actions"><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody '
+                  f'hears about come before tidying.</p><ol class="first">{first}</ol>{owner_question(brief)}</section>')
     return f"""<section class="panel" id="start" role="tabpanel" aria-labelledby="tab-start">
-{partial_view(report)}{brief_panel(report, report["rules"])}<div class="cols"><div><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody hears about come before tidying.</p>
-<ol class="first">{first}</ol></div>
+{partial_view(report)}{priorities}{lower_priority(open_)}<div class="cols"><div><h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
+first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}</div>
 <div><h2>What this review read</h2><p class="lead">What it did not read is not a pass.</p>{not_read_html(report)}
 <h2>Account hygiene</h2><p class="lead">How much of the account follows the basics.</p>
 {rated}
@@ -1241,8 +1300,6 @@ def overview(open_, report, todo, workloads):
 <h3 style="margin-top:22px">Who owns what</h3><p class="small">Where each resource's owner came from. Unknown means
 nobody tagged it, it is in no stack, and CloudTrail's 90 days do not show who made it.</p>
 <div class="meter" style="height:14px">{owner_bar}</div><div class="keys">{owner_keys}</div></div></div>
-<h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
-first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}
 </section>"""
 
 
@@ -1721,7 +1778,7 @@ def finding_row(f, today, report=None):
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
 
 
-def findings_panel(open_, today, report):
+def findings_panel(open_, today, report, harm=""):
     types = sorted({f["type"] for f in open_})
     tier_options = "".join(f'<option value="{t}">{esc(TIERS[t][0])}</option>' for t in ORDER)
     type_options = "".join(f'<option value="{esc(t)}">{esc(TYPE_NAMES.get(t, t))}</option>' for t in types)
@@ -1741,7 +1798,7 @@ def findings_panel(open_, today, report):
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
 draft in this page until you copy the baseline and save it as baseline.json next to the snapshot.</p>
-<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
+{harm}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
 <select id="tier" aria-label="Filter by harm"><option value="">Any harm</option>{tier_options}</select>
 <select id="type" aria-label="Filter by type"><option value="">Any type</option>{type_options}</select>
 <select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
@@ -1879,7 +1936,7 @@ def page(report):
 <p class="where">Account {esc(report['account'])} · {esc(report['region'])} · read {esc(today)} as {esc(caller_kind(report['caller']))} ·
 {plural(sum(report['resources'].values()), 'resource')} · failures checked over {report['window_days']} days.
 Contains account details: keep this file private.</p>{scope_line(report)}
-{summary_table(open_, report, counts)}{triage_bar(counts)}</div></header>
+{status_line(open_, report)}</div></header>
 <div class="tabbar"><div class="wrap"><nav class="tabs" role="tablist" aria-label="Report sections">{nav}</nav></div></div>
 <main class="wrap"><textarea id="out" aria-label="Copied text"></textarea>
 {overview(open_, report, todo, report['workloads'])}
@@ -1888,7 +1945,7 @@ Contains account details: keep this file private.</p>{scope_line(report)}
 {workloads_panel(report['workloads'], report['rules'])}
 {cost_panel(report['cost'], report)}
 {security_panel(security)}
-{findings_panel(open_, today, report)}
+{findings_panel(open_, today, report, summary_table(open_, report, counts) + triage_bar(counts))}
 {blind_panel(report)}
 {decisions_panel(findings, report)}
 <p class="small">Traffic window {report['window_days']} days. Runtime dates read {esc(report['runtimes_read'])}. {tools}.</p>

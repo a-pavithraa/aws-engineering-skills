@@ -962,7 +962,7 @@ class ServeTest(unittest.TestCase):
         buttons = re.findall(r'class="btn agent ask-why" type="button" hidden data-quote="([^"]*)" data-finding="([^"]*)"', page)
         self.assertEqual(1, len(buttons))  # this report has no conclusions; BriefTest covers theirs
         header = page.split("<h1>", 1)[1].split("</header>", 1)[0]
-        self.assertIn("ask-why", header.split('<tr class="t1">', 1)[1].split("</tr>", 1)[0])
+        self.assertIn("ask-why", header.split('data-tier="1"', 1)[1].split("</p>", 1)[0])
         quote, finding = buttons[0]
         self.assertIn("failing, nobody alerted", html.unescape(quote))
         note = {"kind": "annotation", "quote": html.unescape(quote), "where": "Report headline", "finding": html.unescape(finding),
@@ -1075,12 +1075,15 @@ class BriefTest(unittest.TestCase):
         plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
         report = review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=self.brief(plain))
         page = render.page(report)
-        self.assertLess(page.index("What the agent concluded"), page.index("Do these first"))
+        start = page.split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        self.assertLess(start.index("What the agent concluded"), start.index("Workloads at risk"))
+        self.assertNotIn("Do these first", start)  # one priority list: the agent's replaces the report's
+        self.assertIn("Do these first", render.page(plain).split('id="start"', 1)[1].split('id="todo"', 1)[0])
         self.assertIn("Nothing alerts when arv-desk-jobs backs up", page)
         self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", page)
         self.assertIn("What the agent concluded", render.summary(report))
         self.assertNotIn("What the agent concluded", render.page(plain))
-        brief = page.split("What the agent concluded", 1)[1].split("Do these first")[0]
+        brief = page.split("What the agent concluded", 1)[1].split("</section>")[0]
         [(quote, finding)] = re.findall(r'data-quote="([^"]*)" data-finding="([^"]*)">Ask why</button>', brief)
         self.assertTrue(html.unescape(quote).startswith("Nothing alerts when arv-desk-jobs backs up."))
         rule, _, arn = html.unescape(finding).partition(" ")
@@ -1093,8 +1096,16 @@ class BriefTest(unittest.TestCase):
                 report = review.build(snapshot(name), brief=brief)
                 page = render.page(report)
                 self.assertEqual(3, page.count('<details class="concl fold"'))
-                # the first conclusion is open, the rest fold to a line; a check scrolls in the shared command box
-                self.assertEqual(1, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                # every conclusion folds to a line; a check scrolls in the shared command box
+                self.assertEqual(0, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                # no failing, unalerted resource is hidden by the conclusions: each is cited or named under them
+                cited = {c.split(" ", 1)[1] for d in brief["decisions"] for c in d["cites"]}
+                named = re.findall(r'>([^<]+)</a>', page.split('<p class="uncited">', 1)[1].split("</p>", 1)[0]) \
+                    if '<p class="uncited">' in page else []
+                failing = {f["arn"]: f["name"] for f in report["findings"] if f["tier"] == 1 and not f.get("baselined")}
+                self.assertEqual(sorted(n for a, n in failing.items() if a not in cited), sorted(named))
+                if name == "client_shaped":
+                    self.assertEqual(["arv-flow-failing"], named)
                 self.assertEqual(3, page.count('<dt>Check</dt><dd><div class="cmdline">'))
                 for decision in brief["decisions"]:
                     for cite in decision["cites"]:
@@ -1105,6 +1116,25 @@ class BriefTest(unittest.TestCase):
                 self.assertIn('<dt>If</dt><dd><b>The queue is empty:</b> reconcile the original three anyway.', page)
                 self.assertEqual([f["tier"] for f in review.build(snapshot(name))["findings"]],
                                  [f["tier"] for f in report["findings"]])
+
+    def test_a_question_without_decisions_keeps_the_reports_own_priorities(self):
+        plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
+        asked = {"decisions": [], "question": self.brief(plain)["question"]}
+        start = render.page(review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=asked))
+        start = start.split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        self.assertIn("Do these first", start)
+        self.assertNotIn("What the agent concluded", start)
+        self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", start)
+
+    def test_what_is_not_urgent_is_one_line_under_the_priorities(self):
+        report = review.build(snapshot("client_shaped"))
+        open_ = [f for f in report["findings"] if not f.get("baselined")]
+        start = render.page(report).split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        line = html.unescape(re.sub(r"<[^>]+>", "", start.split('<p class="lower">', 1)[1].split("</p>", 1)[0]))
+        for tier in (4, 5, 0):
+            self.assertIn(f'{sum(1 for f in open_ if f["tier"] == tier)} {render.TIERS[tier][0].lower()}', line)
+        self.assertIn(render.money(sum(f.get("monthly") or 0 for f in open_)), line)
+        self.assertLess(start.index("Do these first"), start.index('<p class="lower">'))
 
     def test_start_here_says_what_was_not_read_before_any_conclusion(self):
         for name, denied in (("admin", None), ("client_shaped", "8 kinds of call denied")):
@@ -1566,9 +1596,12 @@ class RenderTest(unittest.TestCase):
         self.assertIn("<h1>AWS account review</h1>", header)
         self.assertIn("as role sandbox ·", header)
         self.assertNotIn(report["caller"], page)  # the page says it is private; it must not print who read it
-        self.assertIn(f'<caption>{head}</caption>', header)
+        self.assertIn(f'</span>{head}</button>', header)  # the status line leads with the verdict's own words
+        self.assertNotIn("<table", header)  # the harm table sits atop All findings, where its rows filter the list
+        findings = page.split('id="findings"', 1)[1]
+        self.assertIn(f'<caption>{head}</caption>', findings)
         self.assertIn(f'data-tier="5"><span class="sw" style="background:var(--t5)"></span>Idle</button></th>'
-                      f'<td class="num">{idle}</td>', header)
+                      f'<td class="num">{idle}</td>', findings)
         self.assertIn(f'<div class="ratio">{idle} of', page)
         self.assertIn(f"{idle} idle or empty:", page)
         self.assertIn(f'<div id="rows" data-page="{render.PAGE["findings"]}">', page)  # 26 findings: more than a page
