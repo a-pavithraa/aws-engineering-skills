@@ -955,14 +955,40 @@ class BriefTest(unittest.TestCase):
                 brief = json.loads((FIXTURE / "notes" / f"{name}.json").read_text(encoding="utf-8"))
                 report = review.build(snapshot(name), brief=brief)
                 page = render.page(report)
-                self.assertEqual(3, page.count('<div class="concl"'))
+                self.assertEqual(3, page.count('<details class="concl fold"'))
+                # the first conclusion is open, the rest fold to a line; a check scrolls in the shared command box
+                self.assertEqual(1, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                self.assertEqual(3, page.count('<dt>Check</dt><dd><div class="cmdline">'))
                 for decision in brief["decisions"]:
                     for cite in decision["cites"]:
                         self.assertIn(f'id="f-{html.escape(render.anchor(cite.replace(" ", "", 1)))}"', page)
-                    self.assertIn(f'<span class="k">Done when</span>{html.escape(decision["verify"])}', page)
-                self.assertIn('<span class="k">If</span>The queue is empty: reconcile the original three anyway.', page)
+                    self.assertIn(f'<dt>Done when</dt><dd>{html.escape(decision["verify"])}</dd>', page)
+                    self.assertEqual(len(decision["cites"]), page.split(html.escape(decision["title"]), 1)[1]
+                                     .split("</details>", 1)[0].count('<a class="chip"'))
+                self.assertIn('<dt>If</dt><dd><b>The queue is empty:</b> reconcile the original three anyway.', page)
                 self.assertEqual([f["tier"] for f in review.build(snapshot(name))["findings"]],
                                  [f["tier"] for f in report["findings"]])
+
+    def test_start_here_says_what_was_not_read_before_any_conclusion(self):
+        for name, denied in (("admin", None), ("client_shaped", "8 kinds of call denied")):
+            with self.subTest(name=name):
+                report = review.build(snapshot(name))
+                start = render.page(report).split('id="start"', 1)[1]
+                banner = start.split('<p class="partial">', 1)[1].split("</p>", 1)[0]
+                self.assertLess(start.index('<p class="partial">'), start.index("Do these first"))
+                spend = 'Spend not read (<a href="#cost">needs --cost</a>)'
+                if report["cost"]["spend"]["status"] == "not collected":
+                    self.assertIn(spend, banner)
+                else:
+                    self.assertNotIn("Spend", banner)
+                self.assertIn("No security scan imported", banner)
+                if denied:
+                    self.assertIn(f'{denied} (<a href="#blind">what is hidden</a>)', banner)
+                else:
+                    self.assertNotIn("denied", banner)
+        report = review.build(snapshot("admin"))
+        report["cost"]["spend"]["status"], report["security"]["status"] = "ok", "ok"
+        self.assertEqual("", render.partial_view(report))
 
     def test_bad_decisions_are_refused(self):
         plain = review.build(snapshot("admin"))

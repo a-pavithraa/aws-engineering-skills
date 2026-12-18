@@ -135,7 +135,24 @@ background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap,.cell.gap a{color:#a6461a;font-weight:600}
 .cell.unknown{color:var(--t0)}.cell.na{color:var(--muted)}
 .brief{border:1px solid #c9b8e6;background:#faf7ff;padding:14px 18px;margin:0 0 26px}
-.brief h3{margin:14px 0 4px}.brief .k{display:inline-block;min-width:5.5em;font-size:12px;color:var(--muted)}.brief p{margin:4px 0;max-width:62em}.brief .by{font-size:13px;line-height:1.6;color:var(--muted)}
+.partial{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;justify-content:space-between;background:#fff6e6;border:1px solid #f0d19a;border-left:4px solid #d89a2b;padding:8px 12px;margin:0 0 16px;font-size:14px}
+.brief-head{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin:0 0 12px}.brief-head h2{margin:0;flex:1}
+.brief details.concl{background:var(--sheet);border:1px solid #ddd0f0;border-radius:6px;margin:0 0 10px;padding:0 16px}
+.brief details.concl[open]{padding-bottom:12px}
+.brief details.concl>summary{display:grid;grid-template-columns:10px 10px minmax(0,1fr) auto;gap:2px 10px;align-items:baseline;padding:12px 0}
+.brief details.concl>summary .dot{align-self:center;margin:0}.brief details.concl>summary h3{margin:0;grid-column:3}
+.brief details.concl>summary>.small{grid-column:4;grid-row:1;color:var(--muted)}
+.brief .preview{grid-column:3;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brief details.concl[open] .preview{display:none}
+dl.kv{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 14px;margin:2px 0 0}
+dl.kv dt{font:600 11.5px/1.9 var(--head);letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}dl.kv dd{margin:0;max-width:62em}
+dl.kv .cmdline{margin:0;background:var(--wash);border:1px solid var(--line);border-radius:4px;padding:6px 8px;align-items:center}
+.evidence{display:flex;flex-wrap:wrap;align-items:center;gap:6px;border-top:1px solid var(--line);margin-top:12px;padding-top:10px}
+.evidence .chip{font-size:12.5px;border:1px solid var(--line);border-radius:12px;padding:2px 10px;color:var(--ink);text-decoration:none}
+.evidence .chip:hover{border-color:var(--act);color:var(--act)}.evidence .ask-why{margin-left:auto}
+.owner-q{border:1px dashed #c9b8e6;border-radius:6px;padding:10px 14px;margin:4px 0 0;background:var(--sheet)}
+@media(max-width:700px){dl.kv{grid-template-columns:1fr;gap:2px}dl.kv dd{margin-bottom:6px}}
+.brief h3{margin:14px 0 4px}.brief p{margin:4px 0;max-width:62em}
 .scope{background:#eef6f8;border:1px solid #b9d7de;padding:8px 12px;margin:10px 0 0;font-size:14px;max-width:62em}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--none);flex:none;margin-top:6px}
 .dot.t1{background:var(--t1)}.dot.t2{background:var(--t2)}.dot.t3{background:var(--t3)}
@@ -160,7 +177,7 @@ details.task[open]>summary,details.wl[open]>summary{border-bottom:1px solid var(
 .steps{display:grid;grid-template-columns:1fr 1fr;gap:12px 20px;margin:14px 0}
 .step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
 details.change>summary{cursor:pointer;color:var(--act);margin:2px 0}
-.cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;word-break:normal}.cmdline code span{display:inline-block;max-width:100%;overflow-wrap:anywhere}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
+.cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;white-space:nowrap;overflow-x:auto;padding-bottom:3px}.cmdline code span{display:inline}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
 .warn{font-size:13px;color:#7a4a00;background:#fff6e6;border:1px solid #f0d19a;padding:6px 10px;margin:10px 0}
 .body table,.wl table{border:0;border-bottom:1px solid var(--line)}
 .flow{overflow-x:auto;margin:12px 0}.flow svg{display:block}
@@ -200,7 +217,8 @@ details.task>summary>*:nth-child(n+2),details.wl>summary>*:nth-child(n+2){grid-c
 .rowhead{display:none}details.row>summary{grid-template-columns:8px 10px minmax(0,1fr)}
 details.row>summary>*:nth-child(n+2){grid-column:3}.row-body{grid-template-columns:1fr;padding-left:12px}
 .tools input[type=search]{min-width:0;width:100%}}
-@media print{nav.tabs,.tools,.decide,.pager,button{display:none}.js .panel{display:block}
+@media print{.cmdline code{white-space:normal}.cmdline code span{display:inline-block;max-width:100%;overflow-wrap:anywhere}
+nav.tabs,.tools,.decide,.pager,button{display:none}.js .panel{display:block}
 [data-page]>tr[hidden]{display:table-row}[data-page]>details[hidden]{display:block}}
 .agent-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.agent-acts[hidden]{display:none}
 details.row.queued>summary{box-shadow:inset 3px 0 0 var(--act)}
@@ -216,7 +234,7 @@ background:var(--sheet);border-left:1px solid var(--line);box-shadow:-6px 0 18px
 .ap-state{flex:1 1 100%;order:3;margin-top:-4px}.ap-head{flex-wrap:wrap}
 .ap-log{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;background:var(--wash)}
 .ap-empty{color:var(--muted);font-size:13px;margin:0}
-.starters{display:grid;gap:6px;margin-top:4px}.starters .btn{text-align:left;color:var(--act);border-color:#b4d0d6}
+.starters{display:grid;gap:4px}.starters .btn{font-size:12.5px;padding:3px 9px}.starters .btn{text-align:left;color:var(--act);border-color:#b4d0d6}
 .msg{max-width:94%;padding:9px 12px;border-radius:10px;font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
 .msg.owner{align-self:flex-end;background:#e1eef0;border:1px solid #c3d9de;border-bottom-right-radius:3px}
 .msg.agent{align-self:flex-start;background:var(--sheet);border:1px solid var(--line);border-bottom-left-radius:3px}
@@ -317,6 +335,13 @@ document.querySelectorAll('button[data-copy]').forEach(b => b.addEventListener('
   const source = document.getElementById(b.dataset.copy); copyText(source.value !== undefined ? source.value : source.textContent, b);
 }));
 document.querySelectorAll('button.cmd').forEach(b => b.addEventListener('click', () => copyText(b.previousElementSibling.textContent, b)));
+document.querySelectorAll('.expand-all').forEach(b => {
+  const all = [...b.closest('.brief').querySelectorAll('details.concl')];
+  const label = () => { b.textContent = all.every(d => d.open) ? 'Collapse all' : 'Expand all'; };
+  b.hidden = false; label();
+  b.addEventListener('click', () => { const open = !all.every(d => d.open); all.forEach(d => { d.open = open; }); label(); });
+  all.forEach(d => d.addEventListener('toggle', label));
+});
 
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
@@ -1084,28 +1109,54 @@ def not_read_html(report):
         for label, text, tab, link in not_read(report)) + '</dl>'
 
 
+def partial_view(report):
+    """Above the fold on Start here: what this review did not read, so its silence is not read as a pass."""
+    denied, spend, security = len(report["coverage"]), report["cost"]["spend"]["status"], report["security"]["status"]
+    gaps = ([f'{plural(denied, "kind of call", "kinds of call")} denied (<a href="#blind">what is hidden</a>)']
+            if denied else [])
+    if spend != "ok":
+        gaps.append('Spend not read (<a href="#cost">needs --cost</a>)' if spend == "not collected"
+                    else f'Cost Explorer {esc(spend)} (<a href="#cost">cost</a>)')
+    if security != "ok":
+        gaps.append('No security scan imported (<a href="#security">how to add it</a>)')
+    if not gaps:
+        return ""
+    return (f'<p class="partial"><b>Partial view:</b> <span>{" · ".join(gaps)}</span>'
+            '<span class="small">Unread checks are not passes.</span></p>')
+
+
 def brief_panel(report, rules):
     """The agent's reply, on the first page the owner sees: labelled as its interpretation, linked to its evidence."""
     brief = report.get("brief")
     if not brief:
         return ""
     author = (brief["decisions"][0]["author"] if brief["decisions"] else (brief["question"] or {}).get("author", ""))
+    tiers = {f["rule"] + " " + f["arn"]: f["tier"] for f in report["findings"]}
+    rank = {t: i for i, t in enumerate(ORDER)}
     items = ""
-    for d in brief["decisions"]:
-        cites = ", ".join(f'<a href="#f-{esc(anchor(c.replace(" ", "", 1)))}">{esc(rules[c.split(" ", 1)[0]]["title"].lower())}'
-                          f' ({esc(c.split(" ", 1)[1].rsplit(":", 1)[-1].rsplit("/", 1)[-1])})</a>' for c in d["cites"])
-        fields = "".join(f'<p><span class="k">{label}</span>{esc(d[key])}</p>' for key, label in
-                         (("observed", "Seen"), ("matters", "Impact"), ("unknown", "Unknown")) if d.get(key))
-        check = (f'<p><span class="k">Check</span><code>{esc(d["check"])}</code> <button class="btn cmd" type="button">'
-                 f'Copy</button>{RUN_CHECK}</p>' if d.get("check") else "")
-        check += "".join(f'<p><span class="k">If</span>{esc(b["if"])}: {esc(b["then"])}</p>' for b in d.get("branches", []))
-        check += f'<p><span class="k">Done when</span>{esc(d["verify"])}</p>' if d.get("verify") else ""
-        items += (f'<div class="concl" data-finding="{esc(d["cites"][0])}"><h3>{esc(d["title"])}</h3>{fields}{check}'
-                  f'<p class="by">Evidence: {cites}. <a href="#f-{esc(anchor(d["cites"][0].replace(" ", "", 1)))}">'
-                  f'Decide what to do</a>.{ask_why(d["title"] + ". " + d["observed"], d["cites"][0])}</p></div>')
-    question = (f'<h3>Question for the owner</h3><p>{esc(brief["question"]["text"])}</p>' if brief["question"] else "")
-    return (f'<section class="brief" aria-labelledby="brief-h"><h2 id="brief-h" style="margin-top:0">What the agent '
-            f'concluded</h2>{items}{question}<p class="by">Written by {esc(author)} from the findings it links to.</p></section>')
+    for i, d in enumerate(brief["decisions"]):
+        chips = "".join(f'<a class="chip" href="#f-{esc(anchor(c.replace(" ", "", 1)))}">{esc(rules[c.split(" ", 1)[0]]["title"].lower())}'
+                        f' ({esc(c.split(" ", 1)[1].rsplit(":", 1)[-1].rsplit("/", 1)[-1])})</a>' for c in d["cites"])
+        rows = [(label, esc(d[key])) for key, label in (("observed", "Seen"), ("matters", "Impact"), ("unknown", "Unknown"))
+                if d.get(key)]
+        rows += [("Check", command("", d["check"], True))] if d.get("check") else []
+        rows += [("If", f'<b>{esc(b["if"])}:</b> {esc(b["then"])}') for b in d.get("branches", [])]
+        rows += [("Done when", esc(d["verify"]))] if d.get("verify") else []
+        fields = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows)
+        worst = min((tiers[c] for c in d["cites"] if c in tiers), key=rank.get, default=None)
+        items += (f'<details class="concl fold" data-finding="{esc(d["cites"][0])}"{" open" if i == 0 else ""}>'
+                  f'<summary>{dot(worst)}<h3>{esc(d["title"])}</h3><span class="preview">{esc(d["observed"])}</span>'
+                  f'<span class="small">{plural(len(d["cites"]), "finding")}</span></summary><dl class="kv">{fields}</dl>'
+                  f'<div class="evidence"><span class="small">Evidence:</span>{chips}<a class="small" href="#f-'
+                  f'{esc(anchor(d["cites"][0].replace(" ", "", 1)))}">Decide what to do</a>'
+                  f'{ask_why(d["title"] + ". " + d["observed"], d["cites"][0])}</div></details>')
+    count = len(brief["decisions"])
+    expand = '<button class="btn expand-all" type="button" hidden>Expand all</button>' if count > 1 else ""
+    question = (f'<div class="owner-q"><b>Question for the owner:</b> {esc(brief["question"]["text"])}</div>'
+                if brief["question"] else "")
+    return (f'<section class="brief" aria-labelledby="brief-h"><div class="brief-head"><h2 id="brief-h">What the agent '
+            f'concluded</h2><span class="small">{plural(count, "conclusion")} · written by {esc(author)} from the findings '
+            f'they cite</span>{expand}</div>{items}{question}</section>')
 
 
 def overview(open_, report, todo, workloads):
@@ -1137,7 +1188,7 @@ def overview(open_, report, todo, workloads):
     meters = "".join(f'<div>{esc(label)}</div><div class="meter"><i style="width:{100 * n / (m or 1):.2f}%;background:{c}"></i></div>'
                      f'<div class="ratio">{n} of {m}</div>' for label, n, m, c in rows if m)
     return f"""<section class="panel" id="start" role="tabpanel" aria-labelledby="tab-start">
-{brief_panel(report, report["rules"])}<div class="cols"><div><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody hears about come before tidying.</p>
+{partial_view(report)}{brief_panel(report, report["rules"])}<div class="cols"><div><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody hears about come before tidying.</p>
 <ol class="first">{first}</ol></div>
 <div><h2>What this review read</h2><p class="lead">What it did not read is not a pass.</p>{not_read_html(report)}
 <h2>Account hygiene</h2><p class="lead">How much of the account follows the basics.</p>
@@ -1166,7 +1217,7 @@ RUN_CHECK = '<button class="btn agent run-check" type="button" hidden>Agent: run
 
 def command(label, text, check=False):
     """check: a read-only command, which the served page can ask the agent to run."""
-    tokens = " ".join(f"<span>{esc(token)}</span>" for token in text.split(" "))  # breaks between flags, never inside one
+    tokens = " ".join(f"<span>{esc(token)}</span>" for token in text.split(" "))  # on paper, breaks between flags only
     return (f'<div class="cmdline">{f"<span class=small>{label}</span> " if label else ""}<code>{tokens}</code> '
             f'<button class="btn cmd" type="button">Copy</button>{RUN_CHECK if check else ""}</div>')
 
@@ -1572,11 +1623,11 @@ AGENT_PANEL = """<aside id="agent-panel" aria-label="Conversation with the agent
 <div class="ap-head"><span class="ap-live"></span><h2>Agent</h2><span class="small ap-state">connecting…</span>
 <button class="btn" type="button" id="ap-hide">Hide</button></div>
 <div class="ap-log" aria-live="polite"><p class="ap-empty">Use Explain, Suggest a fix or Ask on a finding, select any text and Annotate it,
-or Add decisions to message, then send. The agent answers here. It can read the account; changes stay yours to run.</p>
-<div class="starters"><button class="btn" type="button">What should I fix first, and why?</button>
+or Add decisions to message, then send. The agent answers here. It can read the account; changes stay yours to run.</p></div>
+<div class="ap-compose"><div class="starters" aria-label="Suggested questions"><button class="btn" type="button">What should I fix first, and why?</button>
 <button class="btn" type="button">Which of these failures would a customer notice?</button>
-<button class="btn" type="button">What can't this review see that I should worry about?</button></div></div>
-<div class="ap-compose"><div class="chips" aria-label="Added to this message"></div>
+<button class="btn" type="button">What can't this review see that I should worry about?</button></div>
+<div class="chips" aria-label="Added to this message"></div>
 <textarea id="ap-text" aria-label="Message for the agent" placeholder="Write a message for the agent…"></textarea>
 <div class="ap-send"><span class="small" id="ap-status" aria-live="polite">Ctrl+Enter sends</span>
 <button class="btn primary" id="ap-send" type="button">Send to agent</button></div>
