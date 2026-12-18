@@ -621,19 +621,49 @@ if (agent) {
 
   // Commands the agent quotes in backticks: Copy, and Run only when it reads and nothing chains another command.
   const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$]/.test(cmd);
-  function rich(text){
-    return text.split(/(```[\\s\\S]*?```|`[^`\\n]+`)/).filter(Boolean).map(part => {
-      if (!part.startsWith('`')) return document.createTextNode(part);
-      const block = part.startsWith('```'), cmd = part.replace(block ? /^```[\\w-]*\\n?|```$/g : /^`|`$/g, '').trim();
-      const box = el('span', block || cmd.startsWith('aws ') ? 'cmd-block' : ''), copy = el('button', 'btn', 'Copy');
-      box.append(el('code', '', cmd));
-      if (!box.className) return box;
-      copy.type = 'button'; copy.addEventListener('click', () => copyText(cmd, copy)); box.append(copy);
-      if (readOnly(cmd)) {
-        const run = el('button', 'btn primary', 'Run it');
-        run.type = 'button'; run.addEventListener('click', () => runCheck(run, cmd, 'Agent reply', '')); box.append(run);
+  function codeBox(cmd, block){
+    const box = el('span', block || cmd.startsWith('aws ') ? 'cmd-block' : ''), copy = el('button', 'btn', 'Copy');
+    box.append(el('code', '', cmd));
+    if (!box.className) return box;
+    copy.type = 'button'; copy.addEventListener('click', () => copyText(cmd, copy)); box.append(copy);
+    if (readOnly(cmd)) {
+      const run = el('button', 'btn primary', 'Run it');
+      run.type = 'button'; run.addEventListener('click', () => runCheck(run, cmd, 'Agent reply', '')); box.append(run);
+    }
+    return box;
+  }
+  // An agent's reply: `code`, **bold** and lines starting "- " or "* " as a list; any other text shows as written.
+  function inline(text){
+    return text.split(/(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*)/).filter(Boolean).map(part =>
+      part.startsWith('`') ? codeBox(part.slice(1, -1).trim(), false)
+      : /^\\*\\*[^*\\n]+\\*\\*$/.test(part) ? el('b', '', part.slice(2, -2)) : document.createTextNode(part));
+  }
+  function prose(text){
+    const nodes = [];
+    let list = null;
+    text.split('\\n').forEach(line => {
+      const item = /^\\s*[-*] +(.*)$/.exec(line);
+      if (item) {
+        if (!list) {  // a list is a block: the blank lines before it would show as a gap
+          while (nodes.length && nodes[nodes.length - 1].textContent === '\\n') nodes.pop();
+          list = el('ul'); nodes.push(list);
+        }
+        const li = el('li'); li.append(...inline(item[1])); list.append(li);
+        return;
       }
-      return box;
+      list = null;
+      if (nodes.length && nodes[nodes.length - 1].tagName !== 'UL') nodes.push(document.createTextNode('\\n'));
+      nodes.push(...inline(line));
+    });
+    return nodes;
+  }
+  function rich(text){
+    const parts = text.split(/(```[\\s\\S]*?```)/);
+    return parts.flatMap((part, i) => {
+      if (i % 2) return [codeBox(part.replace(/^```[\\w-]*\\n?|```$/g, '').trim(), true)];
+      if (i > 0) part = part.replace(/^\\n+/, '');  // a command box is a block: no blank lines beside it
+      if (i < parts.length - 1) part = part.replace(/\\n+$/, '');
+      return prose(part);
     });
   }
   function bubble(entry, entries, seen){
