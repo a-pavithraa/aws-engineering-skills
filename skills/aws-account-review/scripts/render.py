@@ -449,11 +449,18 @@ if (agent) {
   const intents = {explain: 'Explain', fix: 'Suggest a fix', question: 'Ask'};
   const short = arn => arn.split(/[:/]/).pop();
   const queue = [];
-  let pending = null, shown = '';
+  let pending = null, shown = '', replies = 0, read = null;  // read: agent replies seen; history at load counts as seen
   function el(tag, cls, content){ const e = document.createElement(tag); if (cls) e.className = cls; if (content) e.textContent = content; return e; }
   function open(on){
     panel.hidden = !on; toggle.hidden = on; document.body.classList.toggle('agent-on', on);
     if (on) log.scrollTop = log.scrollHeight;
+    try { localStorage.setItem('review-agent-open', on ? '1' : '0'); } catch (e) {}
+    label();
+  }
+  function label(){
+    if (!panel.hidden) read = replies;
+    toggle.textContent = 'Agent' + (queue.length ? ' (' + queue.length + ' to send)' : '')
+      + (replies > read ? ' · ' + (replies - read) + ' new' : '');
   }
   function message(){ return {text: text.value.trim(), items: queue.map(q => q.item)}; }
   function draw(){
@@ -467,7 +474,7 @@ if (agent) {
     document.querySelectorAll('details.row').forEach(row => row.classList.toggle('queued', queued.has(row)));
     sendButton.textContent = 'Send to agent' + (queue.length ? ' (' + queue.length + ')' : '');
     sendButton.disabled = !queue.length && !text.value.trim();
-    toggle.textContent = 'Agent' + (queue.length ? ' (' + queue.length + ' to send)' : '');
+    label();
     preview.textContent = JSON.stringify(message(), null, 2);
     panel.querySelector('.ap-preview summary').textContent = 'What the agent gets (' + queue.length + ' item' + (queue.length === 1 ? '' : 's') + ')';
   }
@@ -630,6 +637,9 @@ if (agent) {
     fetch('conversation', {headers: {'X-Review-Token': agent.token}, cache: 'no-store'})
       .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(({entries, seen, listening}) => {
+        replies = entries.filter(e => e.from === 'agent').length;
+        if (read === null) read = replies;
+        label();
         const working = entries.some(e => e.from === 'owner' && e.seq <= seen && !entries.some(a => a.to === e.seq));
         panel.querySelector('.ap-live').className = 'ap-live ' + (listening || working ? 'on' : 'idle');
         panel.querySelector('.ap-state').textContent = listening ? 'listening' : working ? 'working on your message'
@@ -644,7 +654,9 @@ if (agent) {
       .catch(() => { panel.querySelector('.ap-live').className = 'ap-live off';
                      panel.querySelector('.ap-state').textContent = 'server stopped: nothing can be sent; ask the agent to run serve.py start'; });
   }
-  draw(); open(true); refresh(); setInterval(refresh, 3000);
+  let stayClosed = false;
+  try { stayClosed = localStorage.getItem('review-agent-open') === '0'; } catch (e) {}
+  draw(); open(!stayClosed); refresh(); setInterval(refresh, 3000);
 }
 """
 
@@ -1616,6 +1628,7 @@ def findings_panel(open_, today, report):
     type_options = "".join(f'<option value="{esc(t)}">{esc(TYPE_NAMES.get(t, t))}</option>' for t in types)
     rank = {t: i for i, t in enumerate(ORDER)}
     rows = "".join(finding_row(f, today, report) for f in sorted(open_, key=lambda f: rank[f["tier"]]))
+    index = json.dumps([[f["rule"], f["arn"], f["title"]] for f in open_]).replace("</", "<\\/")
 
     def options(counts):  # most findings first: the big groups are the ones worth deciding together
         return "".join(f'<option value="{esc(value)}">{esc(label)} ({n})</option>'
@@ -1646,7 +1659,8 @@ and a row with no owner is skipped. Nothing is saved until you copy the baseline
 <div class="rows"><div class="rowhead" aria-hidden="true"><span></span><span></span><span>Finding</span><span>Resource</span>
 <span>Last failure</span><span>Likely owner</span><span>Decision</span></div>
 <div id="rows"{paged(PAGE['findings'], len(open_))}>{rows}</div></div>
-{'' if open_ else '<p class="none">No open findings.</p>'}</section>"""
+{'' if open_ else '<p class="none">No open findings.</p>'}
+<script type="application/json" id="finding-index">{index}</script></section>"""
 
 
 def access_policy(report):

@@ -791,6 +791,8 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([("question", "Did a retry finish it?", self.finding["title"]), ("fix", "", self.finding["title"])],
                          [(i["intent"], i["note"], i["title"]) for i in message["items"]])
         self.assertEqual(entry["seq"], self.conversation()["seen"])  # the page shows it as seen
+        # the agent runs this from the project, not the skill folder
+        self.assertTrue(out["reply"].startswith(f'python "{Path(serve.__file__).resolve()}" reply "{out["report"]}" --to '))
         self.assertEqual(3, self.poll()[0])  # read once; the next poll waits for something new
         with contextlib.redirect_stdout(io.StringIO()):
             serve.main(["reply", str(self.report), "--text", "It retried and failed.", "--to", str(entry["seq"])])
@@ -849,6 +851,22 @@ class ServeTest(unittest.TestCase):
         for container in re.findall(r'(?:<li|<details class="task fold"[^>]*?|<div class="first-step") data-finding="([^"]*)"', page):
             rule, _, arn = html.unescape(container).partition(" ")
             self.assertIn((rule, arn), serve.findings_in(page))
+
+    def test_the_server_knows_each_finding_row_from_the_page_index_and_refuses_a_page_without_one(self):
+        built = review.build(snapshot("admin"))
+        built["findings"][0]["title"] = 'a </script> "b" & c'
+        page = render.page(built)
+        rows = {(html.unescape(r), html.unescape(a)) for r, a in
+                re.findall(r'<details class="row fold"[^>]* data-id="([^"]*)" data-resource="([^"]*)"', page)}
+        known = serve.findings_in(page)
+        self.assertEqual(rows, set(known))
+        first = built["findings"][0]
+        self.assertEqual('a </script> "b" & c', known[first["rule"], first["arn"]])
+
+        self.report.write_text(page.replace('id="finding-index"', 'id="other"'), encoding="utf-8")
+        status, body = self.request("/send", {"text": "", "items": [self.ask()]})
+        self.assertEqual(400, status)
+        self.assertIn("render it again", body)
 
     def test_only_the_page_may_send_and_only_about_findings_in_the_report(self):
         good = {"text": "", "items": [self.ask()]}
