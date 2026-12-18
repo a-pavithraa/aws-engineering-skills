@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    # test_checks, test_template_render and test_baseline.IntegrationTest need terraform, tflint,
+    # checkov and network; run them locally as tests/README.md describes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Offline suite
+        working-directory: tests/scripts
+        run: >
+          uv run --no-project --with copier==9.19.1 --with pyyaml --with boto3
+          python -m unittest
+          test_docs test_install test_profiles test_ci test_triggering_runner
+          test_account_review test_verification test_apply_harness
+          test_baseline.ApplyBaselineTest test_baseline.PruneTest test_baseline.EnvironmentLabelTest
