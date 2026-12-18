@@ -1294,6 +1294,33 @@ console.log(JSON.stringify([merged([a], [], false), merged([a], [b], false), mer
         self.assertEqual([[{**a, "owner": "team-c"}], 0], replaced)
         self.assertEqual([[b], 0], scoped)
 
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's reply formatting")
+    def test_an_agent_reply_shows_bold_lists_and_commands_without_blank_gaps(self):
+        code = "  function codeBox(" + render.JS.split("  function codeBox(", 1)[1].split("  function bubble(", 1)[0]
+        dom = """
+const document = {createTextNode: t => ({nodeType: 3, textContent: t}),
+  createElement: tag => ({nodeType: 1, tagName: tag.toUpperCase(), className: '', textContent: '', kids: [],
+                          append(...k){ this.kids.push(...k); }, addEventListener(){}})};
+function el(tag, cls, content){ const e = document.createElement(tag); if (cls) e.className = cls; if (content) e.textContent = content; return e; }
+const readOnly = () => true, copyText = () => {}, runCheck = () => {};
+const show = n => n.nodeType === 3 ? n.textContent : n.tagName === 'B' ? '<b>' + n.textContent + '</b>'
+  : n.tagName === 'SPAN' ? '[' + n.kids[0].textContent + (n.className ? ' +copy' : '') + ']' : '<' + n.tagName + '>' + n.kids.map(show).join('|');
+"""
+        cases = """
+console.log(JSON.stringify([
+  'Recorded:\\n\\n- **CloudWatch:** 3 started\\n- no `ListExecutions` call\\n\\nOn a real account, run',
+  'Then run\\n\\n```\\naws lambda get-policy --function-name f\\n```\\n\\non one of them.',
+  '2 * 3 = 6 and **x** stays bold; *one star* stays',
+].map(t => rich(t).map(show).join(''))));
+"""
+        out = subprocess.run(["node", "-e", dom + code + cases], capture_output=True, text=True)
+        self.assertEqual(0, out.returncode, out.stderr)
+        listed, block, plain = json.loads(out.stdout)
+        self.assertEqual("Recorded:<UL><LI><b>CloudWatch:</b>| 3 started|<LI>no |[ListExecutions]| callOn a real account, run",
+                         listed)
+        self.assertEqual("Then run[aws lambda get-policy --function-name f +copy]on one of them.", block)
+        self.assertEqual("2 * 3 = 6 and <b>x</b> stays bold; *one star* stays", plain)
+
     def test_a_routed_failure_never_claims_delivery(self):
         self.assertIn("not verified", render.TIERS[3][1])
         report = review.build(snapshot("client_shaped"))
