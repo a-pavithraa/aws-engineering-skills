@@ -58,7 +58,7 @@ The administrator sees 5 resources failing with nobody alerted; the restricted r
 
 Opening the HTML file directly lets you explore the report. The [offline demo prompt](#try-it-without-an-aws-account) also starts a local server so you can ask questions in the **Agent** panel.
 
-Open the full URL the agent prints. In **Start here**, find the EventBridge recommendation, click **Ask why**, enter “Do the 39 failed deliveries prove that the Lambda permission is missing?”, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
+Open the full URL the agent prints. In **Start here**, open the third conclusion, on the EventBridge rule, and click **Ask why** at the end of its evidence row. Enter “Do the 39 failed deliveries prove that the Lambda permission is missing?”, then choose **Add to message** and **Send to agent**. The agent receives the selected claim with your question. You can also open a finding under **All findings** and choose **Explain** or **Suggest a fix**.
 
 ![Synthetic report with an Agent reply explaining why failed deliveries alone cannot prove a permission issue](docs/screenshots/account-review/08-agent.png)
 
@@ -94,7 +94,7 @@ These seven views use the bundled synthetic sandbox with restricted permissions.
 
 ### Account overview
 
-Four resources show recent failures without a visible alert route. The first recommendation walks through an EventBridge rule that failed to deliver all 39 events.
+Four resources show recent failures without a visible alert route. A banner says what this role could not read. Below it, the agent's three conclusions fold to one line each; the third, opened here, walks through an EventBridge rule that failed to deliver all 39 events.
 
 ![Account summary with findings by severity and a read-only check for the failing EventBridge rule](docs/screenshots/account-review/01-start.png)
 
