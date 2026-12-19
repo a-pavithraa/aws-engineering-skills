@@ -1,0 +1,21 @@
+{
+  "framework": "2026-11-16",
+  "research": "docs/research/2026-12-18-well-architected-mapping.md",
+  "practices": {
+    "REL06-BP03": {
+      "pillar": "Reliability",
+      "title": "Send notifications with real-time processing and alarming",
+      "url": "https://docs.aws.amazon.com/wellarchitected/latest/framework/rel06-bp03.html"
+    }
+  },
+  "rules": {
+    "LAMBDA_NOT_OBSERVED": "REL06-BP03",
+    "SQS_NOT_OBSERVED": "REL06-BP03",
+    "ECS_NOT_OBSERVED": "REL06-BP03",
+    "ELB_NOT_OBSERVED": "REL06-BP03",
+    "EVENTS_NOT_OBSERVED": "REL06-BP03",
+    "CONNECT_NOT_OBSERVED": "REL06-BP03",
+    "SFN_NOT_OBSERVED": "REL06-BP03",
+    "APIGW_NOT_OBSERVED": "REL06-BP03"
+  }
+}

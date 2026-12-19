@@ -1,10 +1,11 @@
 """One self-contained HTML page from review.build(): no network, no external files, same input gives same bytes.
 
-Tabs: Start here (verdict, first actions, hygiene, what was not read), To do (one task per rule: check, then change),
-Workloads (ranked, each with why its resources belong together, a flow drawing and the first thing to check), Cost
-(spend, savings, log storage), Security (Prowler's failed checks, when given), All findings (filters and decisions),
-Can't see (denied calls), Decisions. Long lists are paged in the browser. Without JavaScript every tab and every item
-shows, one after another.
+Tabs: Start here (status, one priority list, what was not read, workloads at risk, hygiene), Monitoring, Workloads
+(ranked, each with why its resources belong together, a flow drawing and the first thing to check), Cost (spend,
+savings, log storage), Security (Prowler's failed checks, only when given), All findings (the harm table, filters and
+decisions), Decisions. Pages without a tab, opened by links: To do (All findings by kind of problem: check, change,
+prevent), Can't see (denied calls), and Security when no scan was imported. Long lists are paged in the browser.
+Without JavaScript every page and every item shows, one after another.
 """
 
 import hashlib
@@ -18,10 +19,12 @@ TIERS = {
     2: ("Nobody would be alerted", "Running with traffic; a failure would go unnoticed."),
     3: ("Failed, alarm routed", "Failed in the review window, and an alert route exists. Whether an alert reached someone for this failure is not verified: check someone acted on it."),
     4: ("Configuration", "Costs money or hides problems; not urgent."),
-    5: ("Idle", "No traffic, no trigger, no stack. Confirm with the owner before deleting."),
+    5: ("Idle", "Paid for and unused: no traffic, nothing attached, stopped, or left behind. Confirm with the owner before deleting."),
     0: ("Can't check", "This caller cannot read what decides these. They are not passes."),
 }
 ORDER = (1, 2, 3, 4, 5, 0)
+# review.WASTE, with what one finding counts: tier 5, cleanup candidates
+WASTE = {"IDLE": "idle resource", "ELB_NO_TARGETS": "load balancer", "ALARM_ORPHANED": "alarm"}
 FAILURES = {"LAMBDA_ERRORS", "LAMBDA_THROTTLES", "SQS_MESSAGE_AGE", "DLQ_HAS_MESSAGES", "ECS_UNSTABLE", "ELB_NO_HEALTHY_TARGET",
             "EVENTS_FAILED", "CONNECT_FAILURES", "SFN_FAILED", "APIGW_5XX", "STREAM_ITERATOR_AGE"}
 
@@ -59,6 +62,12 @@ ACTIONS = {
     "LAMBDA_PC_UNUSED": "Cut provisioned concurrency nobody uses",
     "ELB_NO_HEALTHY_TARGET": "Fix load balancers whose targets are all unhealthy",
     "ELB_NO_TARGETS": "Delete load balancers with nothing behind them",
+    "ALARM_ORPHANED": "Delete alarms on resources that are gone",
+    "APIGW_CACHE_UNUSED": "Turn off API caches nothing hits",
+    "DDB_CAPACITY_UNUSED": "Cut table capacity nobody uses",
+    "KINESIS_SHARDS_UNUSED": "Cut stream shards nobody uses",
+    "CLOUDTRAIL_DUPLICATE": "Stop paying for a second copy of management events",
+    "S3_LIFECYCLE_GAPS": "Expire old versions and unfinished uploads",
     "LAMBDA_TRACING": "Turn on tracing",
     "IDLE": "Confirm and delete idle resources",
     "ALARM_TOPIC_UNVERIFIED": "Ask who receives these alarm topics",
@@ -67,7 +76,9 @@ ACTIONS = {
 TYPE_NAMES = {"function": "function", "queue": "queue", "topic": "topic", "log_group": "log group", "bucket": "bucket",
               "cluster": "ECS cluster", "service": "ECS service", "outside": "trigger", "load_balancer": "load balancer",
               "instance": "EC2 instance", "volume": "EBS volume", "address": "Elastic IP", "event_rule": "EventBridge rule",
-              "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API"}
+              "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API", "table": "DynamoDB table",
+              "stream": "Kinesis stream", "nat_gateway": "NAT gateway", "vpc_endpoint": "interface endpoint", "trail": "trail",
+              "alarm": "alarm"}
 PAGE = {"resources": 8, "workloads": 10, "findings": 25, "table": 15}  # items per page in the browser
 ALONE = "Not connected to anything"  # review.STANDALONE
 # edge kind -> (label on the arrow, verb in the sentence below the drawing)
@@ -80,7 +91,7 @@ SEVERITY_CLASS = {"Critical": "t1", "High": "t2", "Medium": "t3", "Low": "t4"}
 
 CSS = """
 :root{--paper:#eef2f1;--sheet:#fff;--ink:#14212b;--muted:#596872;--line:#d3dbde;--act:#0e5e6f;--wash:#f6f8f8;
---t1:#c21f32;--t2:#d9622b;--t3:#b7871a;--t4:#44718f;--t5:#6e8b57;--t0:#6b777d;--none:#a9b4b9;
+--t1:#c21f32;--t2:#d9622b;--t3:#b7871a;--t4:#44718f;--t5:#8a7a63;--t0:#6b777d;--none:#a9b4b9;
 --head:"Bahnschrift","DIN Alternate","DIN 2014","Barlow Semi Condensed","Arial Narrow",sans-serif;
 --body:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;--mono:"Cascadia Mono",Consolas,ui-monospace,monospace}
 *{box-sizing:border-box}html{background:var(--paper)}
@@ -98,6 +109,13 @@ table.summary{border:0;background:none;margin:0 0 14px;font-variant-numeric:tabu
 cursor:pointer;display:flex;gap:8px;align-items:center}.summary tbody th button:hover{text-decoration:underline}
 .summary tr.t1 th{font-weight:600}.summary tr.t1 td.num{color:var(--t1)}
 h1{font:600 clamp(24px,2.6vw,30px)/1.15 var(--head);letter-spacing:-.005em;margin:4px 0 4px}
+.status{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;font:400 15px/1.45 var(--body)}
+.status button[data-tier]{border:0;background:none;padding:0;font:inherit;color:var(--ink);cursor:pointer;display:inline-flex;gap:8px;
+align-items:baseline;text-align:left}.status button[data-tier] .sw{flex:none;align-self:center}
+.status a{color:var(--ink);display:inline-flex;gap:8px;align-items:baseline}.status a .sw{flex:none;align-self:center}
+.status button[data-tier]:hover{text-decoration:underline}.status button[data-tier="1"]{font-weight:600}.status-detail{margin:4px 0 0}
+.brief p.uncited{max-width:none;margin:4px 0 10px;padding:8px 14px;border-left:3px solid var(--t1);background:var(--sheet)}
+#findings .triage{margin-bottom:14px}.views{margin:4px 0 12px}.views b{font-weight:600}.lower{margin:14px 0 4px;color:var(--muted)}.lower b{color:var(--ink)}
 .triage{display:block;width:100%;height:22px;border-radius:3px;overflow:hidden}
 .sw{width:11px;height:11px;border-radius:2px;display:inline-block;flex:none}
 nav.tabs{display:flex;gap:0 4px;overflow-x:auto;scrollbar-width:thin}
@@ -122,7 +140,7 @@ dl.read dt{font:600 15px/1.4 var(--head)}dl.read dd{margin:0}
 .meter{height:10px;background:#dfe6e8;border-radius:2px;display:flex;overflow:hidden}.meter i{display:block;height:100%}
 .ratio{font:500 14px var(--head);white-space:nowrap;text-align:right}
 .keys{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--muted);margin:6px 0 0}
-table{width:100%;border-collapse:collapse;background:var(--sheet);border:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;background:var(--sheet);border:1px solid var(--line)}table.fixed{table-layout:fixed}
 th,td{text-align:left;vertical-align:top;padding:9px 10px;border-top:1px solid var(--line)}
 th{font:500 13px var(--head);color:var(--muted);background:var(--wash)}
 td.name{word-break:break-all;min-width:160px}
@@ -130,7 +148,7 @@ code{font:12.5px/1.45 var(--mono);word-break:break-all}
 .pill{display:inline-block;font-size:12px;line-height:18px;border-radius:9px;padding:0 8px;margin:2px 4px 2px 0;
 background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .pill.t1{border-color:var(--t1);color:var(--t1)}.pill.t2{border-color:var(--t2);color:#a6461a}.pill.t3{border-color:var(--t3);color:#806008}
-.pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#55703f}.pill.t0{border-color:var(--t0);color:var(--t0)}
+.pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#6b5d48}.pill.t0{border-color:var(--t0);color:var(--t0)}
 .pill.recent{background:#fff3df;border-color:#e6b467}
 .cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap,.cell.gap a{color:#a6461a;font-weight:600}
 .cell.unknown{color:var(--t0)}.cell.na{color:var(--muted)}
@@ -142,7 +160,7 @@ background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .brief details.concl>summary{display:grid;grid-template-columns:10px 10px minmax(0,1fr) auto;gap:2px 10px;align-items:baseline;padding:12px 0}
 .brief details.concl>summary .dot{align-self:center;margin:0}.brief details.concl>summary h3{margin:0;grid-column:3}
 .brief details.concl>summary>.small{grid-column:4;grid-row:1;color:var(--muted)}
-.brief .preview{grid-column:3;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brief .preview{grid-column:3;font-size:13px;color:var(--muted);overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .brief details.concl[open] .preview{display:none}
 dl.kv{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 14px;margin:2px 0 0}
 dl.kv dt{font:600 11.5px/1.9 var(--head);letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}dl.kv dd{margin:0;max-width:62em}
@@ -174,8 +192,8 @@ details.task>summary{grid-template-columns:8px 10px minmax(0,1fr) auto}
 details.task[open]>summary,details.wl[open]>summary{border-bottom:1px solid var(--line)}
 .aside{display:grid;gap:2px;justify-items:start}
 .body{padding:6px 18px 18px}.body>p{max-width:62em}
-.steps{display:grid;grid-template-columns:1fr 1fr;gap:12px 20px;margin:14px 0}
-.step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
+.steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;margin:14px 0}
+.step.prevent{grid-column:1/-1}.step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
 details.change>summary{cursor:pointer;color:var(--act);margin:2px 0}
 .cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;white-space:nowrap;overflow-x:auto;padding-bottom:3px}.cmdline code span{display:inline}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
 .warn{font-size:13px;color:#7a4a00;background:#fff6e6;border:1px solid #f0d19a;padding:6px 10px;margin:10px 0}
@@ -230,7 +248,7 @@ background:var(--sheet);border-left:1px solid var(--line);box-shadow:-6px 0 18px
 #annotate{position:absolute;z-index:29;padding:3px 10px;box-shadow:0 4px 12px rgba(20,33,43,.2)}
 .ap-head{display:flex;align-items:center;gap:9px;padding:14px 16px;border-bottom:1px solid var(--line)}
 .ap-head h2{font:600 18px var(--head);margin:0;flex:1}.ap-head .ap-live{flex:none}
-.ap-live{width:9px;height:9px;border-radius:50%;background:var(--none)}.ap-live.on{background:var(--t5)}.ap-live.idle{background:var(--t3)}.ap-live.off{background:var(--t1)}
+.ap-live{width:9px;height:9px;border-radius:50%;background:var(--none)}.ap-live.on{background:#55703f}.ap-live.idle{background:var(--t3)}.ap-live.off{background:var(--t1)}
 .ap-state{flex:1 1 100%;order:3;margin-top:-4px}.ap-head{flex-wrap:wrap}
 .ap-log{flex:1;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;background:var(--wash)}
 .ap-empty{color:var(--muted);font-size:13px;margin:0}
@@ -270,8 +288,10 @@ JS = """
 document.documentElement.classList.add('js');
 const root = document.body.dataset.root;
 const tabs = [...document.querySelectorAll('nav.tabs button')];
+const viewName = s => s.dataset.name || document.getElementById('tab-' + s.id)?.firstChild.textContent || 'Report';
 function activate(id){
-  tabs.forEach(t => { const on = t.dataset.panel === id; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; });
+  const owner = document.getElementById(id)?.dataset.tab || id;  // To do, Can't see: their tab stays focusable
+  tabs.forEach(t => { const on = t.dataset.panel === owner; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; });
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === id));
 }
 
@@ -342,6 +362,12 @@ document.querySelectorAll('.expand-all').forEach(b => {
   b.addEventListener('click', () => { const open = !all.every(d => d.open); all.forEach(d => { d.open = open; }); label(); });
   all.forEach(d => d.addEventListener('toggle', label));
 });
+// conclusions start folded; a printed report must still carry their evidence
+let folded = [];
+addEventListener('beforeprint', () => {
+  folded = [...document.querySelectorAll('details.concl:not([open])')]; folded.forEach(d => { d.open = true; });
+});
+addEventListener('afterprint', () => { folded.forEach(d => { d.open = false; }); folded = []; });
 
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
@@ -367,6 +393,8 @@ function filter(){
 filters.forEach(el => el.addEventListener('input', filter));
 function showAll(){ filters.forEach(f => f.value = ''); filter(); }
 document.getElementById('show-all').addEventListener('click', showAll);
+// "Each finding (N)" promises the whole list, so coming back from To do drops a filter set earlier
+document.querySelectorAll('.views a[href="#findings"]').forEach(a => a.addEventListener('click', showAll));
 document.querySelectorAll('button[data-tier]').forEach(b => b.addEventListener('click', () => {
   filters.forEach(f => f.value = ''); tierFilter.value = b.dataset.tier; filter(); reveal('findings');
 }));
@@ -445,7 +473,7 @@ function decisions(done){
   entries.sort((a, b) => (a.id + a.resource).localeCompare(b.id + b.resource));
   return [entries, missing.length ? '. ' + missing.length + ' skipped because owner or date is empty' : ''];
 }
-function status(text){ document.querySelectorAll('.status').forEach(s => s.textContent = text); }
+function status(text){ document.querySelectorAll('.copy-status').forEach(s => s.textContent = text); }
 // The copy is the whole baseline: decisions it was loaded with, then the drafts, which replace a loaded decision on
 // the same finding. A scoped page holds only its own, so it copies the drafts for merging instead.
 function merged(loaded, drafts, scoped){
@@ -552,8 +580,8 @@ if (agent) {
     annotate('Annotate', hit.quote, hit.at, '', hit.range.getBoundingClientRect());
   });
   function annotate(verb, quote, at, finding, box){
-    const section = at.closest('.panel'), row = at.closest('details.row'), tab = section && $('tab-' + section.id);
-    pending = {row, annotation: {quote, where: tab ? tab.firstChild.textContent : at.closest('header') ? 'Report headline' : 'Report',
+    const section = at.closest('.panel'), row = at.closest('details.row'), tab = section && viewName(section);
+    pending = {row, annotation: {quote, where: tab ? tab : at.closest('header') ? 'Report headline' : 'Report',
                finding: finding || (row ? row.dataset.id + ' ' + row.dataset.resource : at.closest('[data-finding]')?.dataset.finding || '')}};
     $('ask-what').textContent = verb + ': “' + (quote.length > 90 ? quote.slice(0, 90) + '…' : quote) + '”';
     note.placeholder = 'Your question (leave empty to ask why the report says this)';
@@ -569,7 +597,7 @@ if (agent) {
     const row = button.closest('details.row'), section = button.closest('.panel');
     const finding = row ? row.dataset.id + ' ' + row.dataset.resource : (button.closest('[data-finding]')?.dataset.finding || '');
     runCheck(button, button.parentElement.querySelector('code').textContent,
-             section ? $('tab-' + section.id).firstChild.textContent : 'Report', finding);
+             section ? viewName(section) : 'Report', finding);
   }));
   // Ask why: on the conclusions and tasks, where a reader wants the reasoning; the quote is the claim beside it.
   document.querySelectorAll('.ask-why').forEach(button => button.addEventListener('click', () =>
@@ -620,7 +648,7 @@ if (agent) {
   toggle.addEventListener('click', () => open(true));
 
   // Commands the agent quotes in backticks: Copy, and Run only when it reads and nothing chains another command.
-  const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$]/.test(cmd);
+  const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$\\r\\n]/.test(cmd);
   function codeBox(cmd, block){
     const box = el('span', block || cmd.startsWith('aws ') ? 'cmd-block' : ''), copy = el('button', 'btn', 'Copy');
     box.append(el('code', '', cmd));
@@ -742,7 +770,11 @@ def dot(tier):
 
 
 def last_failure(f, today):
-    """The date and its age, so a failure from months ago is not read as current."""
+    """The date and its age, so a failure from months ago is not read as current; for waste, what it costs and since when."""
+    if f.get("monthly") and f["rule"] not in FAILURES:
+        return f'{money(f["monthly"])} a month' + (f'<br>{esc(f["since"])}' if f.get("since") else "")
+    if f.get("since"):
+        return esc(f["since"])
     if f["rule"] not in FAILURES or not f.get("last_seen"):
         return ""
     gap = (date.fromisoformat(today) - date.fromisoformat(f["last_seen"][:10])).days
@@ -1013,7 +1045,7 @@ def tally(by_tier):
 def idle_counts(open_):
     """Tier 5 in resources, the one count every panel uses, and how it splits into its two rules."""
     resources = len({f["arn"] for f in open_ if f["tier"] == 5})
-    rules = {rule: sum(1 for f in open_ if f["rule"] == rule) for rule in ("IDLE", "ELB_NO_TARGETS")}
+    rules = {rule: sum(1 for f in open_ if f["rule"] == rule and f["tier"] == 5) for rule in WASTE}
     return resources, rules
 
 
@@ -1036,27 +1068,30 @@ def named_link(f):
     return f'<a href="#{esc(target)}">{esc(text)}</a>'
 
 
-def verdict(open_, report):
-    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources).
+def tier_phrase(report, tier):
+    """Resources in a tier and the verdict's words for them, deferred ones named.
 
-    The status counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
+    Counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
     """
-    def resources(tier, deferred=False):
-        return len({f["arn"] for f in report["findings"] if f["tier"] == tier and (not deferred or f.get("baselined"))})
+    found = {f["arn"] for f in report["findings"] if f["tier"] == tier}
+    deferred = len({f["arn"] for f in report["findings"] if f["tier"] == tier and f.get("baselined")})
+    words = {1: f"{plural(len(found), 'resource')} failing, nobody alerted",
+             2: f"{plural(len(found), 'running resource')} with no alarm",
+             3: f"{plural(len(found), 'resource')} failing; an alert route exists, delivery not verified"}.get(tier, "")
+    return len(found), words + (f" ({deferred} deferred by a decision)" if deferred else "")
 
-    def counted(tier, text):
-        deferred = resources(tier, deferred=True)
-        return text + (f" ({deferred} deferred by a decision)" if deferred else "")
 
-    one, two, three = resources(1), resources(2), resources(3)
-    unreadable, unverified = len(report.get("coverage", [])), resources(0)
+def verdict(open_, report):
+    """A one-line status, the latest unalerted failure and earlier failures still unalarmed (HTML: they link resources)."""
+    (one, one_text), (two, two_text), (three, three_text) = (tier_phrase(report, t) for t in (1, 2, 3))
+    unreadable, unverified = len(report.get("coverage", [])), tier_phrase(report, 0)[0]
     today = report["collected_at"][:10]
     if one:
-        head = counted(1, f"{plural(one, 'resource')} failing, nobody alerted")
+        head = one_text
     elif three:
-        head = counted(3, f"{plural(three, 'resource')} failing; an alert route exists, delivery not verified")
+        head = three_text
     elif two:
-        head = counted(2, f"No failures, but {plural(two, 'running resource')} with no alarm")
+        head = f"No failures, but {two_text}"
     elif unreadable or unverified:
         head = ("No failures seen, but this review could not read everything: "
                 + " and ".join(part for part in (plural(unreadable, "API operation") + " unreadable" if unreadable else "",
@@ -1090,15 +1125,31 @@ def caller_kind(arn):
     return "an IAM user" if kind.startswith("user/") else "an IAM identity"
 
 
+def status_line(open_, report):
+    """Under the title: the verdict's words for tiers 1 to 3, each filtering All findings, and the latest failure."""
+    head, last, earlier = verdict(open_, report)
+    items = [(t, words) for t in (1, 2, 3) for n, words in [tier_phrase(report, t)] if n]
+    if not items:
+        return f'<p class="status"><b>{esc(head)}</b></p>'
+    quote = text(f"{head}. {last}")
+    still_open = {f["tier"] for f in open_}
+    parts = "".join(
+        (f'<button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</button>'
+         if t in still_open else
+         f'<a href="#decisions"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</a>')
+        + (ask_why(quote) if t == 1 else "") for t, words in items)
+    detail = " ".join(x for x in (last, earlier) if x)
+    return f'<p class="status">{parts}</p>' + (f'<p class="small status-detail">{detail}</p>' if detail else "")
+
+
 def summary_table(open_, report, counts):
-    """Under the title: open findings by harm, each row filtering All findings, then resources nobody owns."""
+    """Atop All findings: open findings by harm, each row filtering the list, then resources nobody owns."""
     head, last, earlier = verdict(open_, report)
     resources = {t: len({f["arn"] for f in open_ if f["tier"] == t}) for t in ORDER}
     notes = {1: f"On {plural(resources[1], 'resource')}. {last}".strip(), 2: f"{esc(TIERS[2][1])} {earlier}".strip()}
     rows = "".join(
         f'<tr class="t{t}"><th><button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>'
-        f'{esc(TIERS[t][0])}</button></th><td class="num">{counts[t]}</td><td>{notes.get(t) or esc(TIERS[t][1])}'
-        f'{ask_why(text(head + ". " + notes[1])) if t == 1 else ""}</td></tr>'
+        f'{esc(TIERS[t][0])}</button></th><td class="num">{counts[t]}</td><td>{notes.get(t) or esc(TIERS[t][1])}</td></tr>'
         for t in ORDER if counts[t])
     unknown, total = report["owners"].get("unknown", 0), sum(report["resources"].values())
     if unknown:
@@ -1130,7 +1181,7 @@ def not_read(report):
     blind_text = (f"{plural(denied, 'kind of call', 'kinds of call')} denied; each hides something." if denied else
                   "Every call this review makes was allowed.")
     return [("Security", security_text, "security", "See them" if security["status"] == "ok" else "How to add it"),
-            ("Spend", spend_text, "cost", "Cost"), ("Access", blind_text, "blind", "What is hidden" if denied else "")]
+            ("Spend", spend_text, "cost", "Cost"), ("Access", blind_text, "blind", "What is hidden" if denied else "Details")]
 
 
 def not_read_html(report):
@@ -1155,16 +1206,36 @@ def partial_view(report):
             '<span class="small">Unread checks are not passes.</span></p>')
 
 
-def brief_panel(report, rules):
+def owner_question(brief):
+    return (f'<div class="owner-q"><b>Question for the owner:</b> {esc(brief["question"]["text"])}</div>'
+            if brief and brief["question"] else "")
+
+
+def uncited(open_, decisions):
+    """Under the conclusions: failing resources nobody is alerted about that no conclusion cites, so none is hidden."""
+    cited = {c.split(" ", 1)[1] for d in decisions for c in d["cites"]}
+    missed = {}
+    for f in sorted(open_, key=lambda f: (f["rule"] not in FAILURES, f["name"])):  # link the failure, not its missing alarm
+        if f["tier"] == 1 and f["arn"] not in cited:
+            missed.setdefault(f["arn"], f)
+    if not missed:
+        return ""
+    links = ", ".join(f'<a href="#f-{esc(anchor(f["rule"] + f["arn"]))}">{esc(f["name"])}</a>'
+                      for f in sorted(missed.values(), key=lambda f: f["name"]))
+    return (f'<p class="uncited">{plural(len(missed), "more resource")} failing, nobody alerted, not in these '
+            f'conclusions: {links}</p>')
+
+
+def brief_panel(report, rules, open_):
     """The agent's reply, on the first page the owner sees: labelled as its interpretation, linked to its evidence."""
     brief = report.get("brief")
-    if not brief:
+    if not brief or not brief["decisions"]:
         return ""
     author = (brief["decisions"][0]["author"] if brief["decisions"] else (brief["question"] or {}).get("author", ""))
     tiers = {f["rule"] + " " + f["arn"]: f["tier"] for f in report["findings"]}
     rank = {t: i for i, t in enumerate(ORDER)}
     items = ""
-    for i, d in enumerate(brief["decisions"]):
+    for d in brief["decisions"]:
         chips = "".join(f'<a class="chip" href="#f-{esc(anchor(c.replace(" ", "", 1)))}">{esc(rules[c.split(" ", 1)[0]]["title"].lower())}'
                         f' ({esc(c.split(" ", 1)[1].rsplit(":", 1)[-1].rsplit("/", 1)[-1])})</a>' for c in d["cites"])
         rows = [(label, esc(d[key])) for key, label in (("observed", "Seen"), ("matters", "Impact"), ("unknown", "Unknown"))
@@ -1174,7 +1245,7 @@ def brief_panel(report, rules):
         rows += [("Done when", esc(d["verify"]))] if d.get("verify") else []
         fields = "".join(f"<dt>{label}</dt><dd>{value}</dd>" for label, value in rows)
         worst = min((tiers[c] for c in d["cites"] if c in tiers), key=rank.get, default=None)
-        items += (f'<details class="concl fold" data-finding="{esc(d["cites"][0])}"{" open" if i == 0 else ""}>'
+        items += (f'<details class="concl fold" data-finding="{esc(d["cites"][0])}">'
                   f'<summary>{dot(worst)}<h3>{esc(d["title"])}</h3><span class="preview">{esc(d["observed"])}</span>'
                   f'<span class="small">{plural(len(d["cites"]), "finding")}</span></summary><dl class="kv">{fields}</dl>'
                   f'<div class="evidence"><span class="small">Evidence:</span>{chips}<a class="small" href="#f-'
@@ -1182,11 +1253,20 @@ def brief_panel(report, rules):
                   f'{ask_why(d["title"] + ". " + d["observed"], d["cites"][0])}</div></details>')
     count = len(brief["decisions"])
     expand = '<button class="btn expand-all" type="button" hidden>Expand all</button>' if count > 1 else ""
-    question = (f'<div class="owner-q"><b>Question for the owner:</b> {esc(brief["question"]["text"])}</div>'
-                if brief["question"] else "")
     return (f'<section class="brief" aria-labelledby="brief-h"><div class="brief-head"><h2 id="brief-h">What the agent '
             f'concluded</h2><span class="small">{plural(count, "conclusion")} · written by {esc(author)} from the findings '
-            f'they cite</span>{expand}</div>{items}{question}</section>')
+            f'they cite</span>{expand}</div>{items}{uncited(open_, brief["decisions"])}{owner_question(brief)}</section>')
+
+
+def lower_priority(open_):
+    """One line for what is not urgent, so the list above stays the only priority list."""
+    counts = [(n, TIERS[t][0].lower()) for t in (4, 5, 0) for n in [sum(1 for f in open_ if f["tier"] == t)] if n]
+    if not counts:
+        return ""
+    paid = sum(f.get("monthly") or 0 for f in open_)
+    return (f'<p class="lower"><b>Lower priority:</b> {", ".join(f"{n} {label}" for n, label in counts)}'
+            f'{f"; about {money(paid)} a month paid for what may be unused" if paid else ""}. '
+            '<a href="#cost">Cost</a> · <a href="#findings">All findings</a></p>')
 
 
 def overview(open_, report, todo, workloads):
@@ -1217,9 +1297,14 @@ def overview(open_, report, todo, workloads):
             ("Idle or empty", idle_counts(open_)[0], sum(counts.values()), "var(--t5)")]
     meters = "".join(f'<div>{esc(label)}</div><div class="meter"><i style="width:{100 * n / (m or 1):.2f}%;background:{c}"></i></div>'
                      f'<div class="ratio">{n} of {m}</div>' for label, n, m, c in rows if m)
+    brief = report.get("brief")
+    # One priority list: the agent's conclusions when it wrote any, else the report's own, never both
+    priorities = (brief_panel(report, report["rules"], open_) if brief and brief["decisions"] else
+                  f'<section class="first-actions"><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody '
+                  f'hears about come before tidying.</p><ol class="first">{first}</ol>{owner_question(brief)}</section>')
     return f"""<section class="panel" id="start" role="tabpanel" aria-labelledby="tab-start">
-{partial_view(report)}{brief_panel(report, report["rules"])}<div class="cols"><div><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody hears about come before tidying.</p>
-<ol class="first">{first}</ol></div>
+{partial_view(report)}{priorities}{lower_priority(open_)}<div class="cols"><div><h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
+first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}</div>
 <div><h2>What this review read</h2><p class="lead">What it did not read is not a pass.</p>{not_read_html(report)}
 <h2>Account hygiene</h2><p class="lead">How much of the account follows the basics.</p>
 {rated}
@@ -1227,8 +1312,6 @@ def overview(open_, report, todo, workloads):
 <h3 style="margin-top:22px">Who owns what</h3><p class="small">Where each resource's owner came from. Unknown means
 nobody tagged it, it is in no stack, and CloudTrail's 90 days do not show who made it.</p>
 <div class="meter" style="height:14px">{owner_bar}</div><div class="keys">{owner_keys}</div></div></div>
-<h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
-first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}
 </section>"""
 
 
@@ -1256,6 +1339,17 @@ def tier_counts(items):
     """'1 failing, nobody alerted; 9 configuration': the worst tier alone would make every resource look urgent."""
     counts = {t: sum(1 for f in items if f["tier"] == t) for t in ORDER}
     return "; ".join(f"{n} {TIERS[t][0].lower()}" for t, n in counts.items() if n)
+
+
+def prevent(f):
+    """Pilot: the Terraform check that stops a new one, and the practice behind it, on rules that fit one closely."""
+    p = f.get("practice")
+    if not p:
+        return ""
+    harness = (f'<p>In Terraform, the aws-iac-team-harness check <code>{esc(f["harness"])}</code> fails a change that adds '
+               f'one with no alarm on it.</p>' if f["harness"] else "")
+    return (f'<div class="step prevent"><h4>Prevent it next time</h4>{harness}<p>Well-Architected, {esc(p["pillar"])}: '
+            f'{esc(p["title"])} (<a href="{esc(p["url"])}" rel="noreferrer">{esc(p["id"])}</a>).</p></div>')
 
 
 def action_section(rule, items, open_=False):
@@ -1296,16 +1390,23 @@ def action_section(rule, items, open_=False):
 <div class="body"><p>{esc(first['title'])}. {esc(first['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>
 <div class="steps"><div class="step"><h4>Check (read-only)</h4><p>Confirm it on {esc(first['name'])} before changing anything.</p>
 {command("", first["repro"], True)}</div>
-<div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div></div>
-<table><thead><tr><th>Resource</th><th>Workload</th><th>Likely owner</th><th style="width:50%">Commands</th></tr></thead>
+<div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div>{prevent(first)}</div>
+<table class="fixed"><thead><tr><th style="width:28%">Resource</th><th style="width:11%">Workload</th><th style="width:11%">Likely owner</th><th style="width:50%">Commands</th></tr></thead>
 <tbody{paged(PAGE['resources'], len(items))}>{"".join(row(f) for f in items)}</tbody></table></div></details>"""
 
 
-def todo_panel(todo, report):
+def views(kinds, findings, on):
+    """All findings and To do are two views of one list: each links to the other."""
+    each, by = f"Each finding ({findings})", f"By kind of problem ({kinds})"
+    return ('<p class="views">' + (f'<b>{each}</b> · <a href="#todo">{by}</a>' if on == "findings" else
+                                    f'<a href="#findings">{each}</a> · <b>{by}</b>') + '</p>')
+
+
+def todo_panel(todo, report, count):
     body = "".join(action_section(rule, items, open_=i == 0) for i, (rule, items) in enumerate(todo)) or \
         '<p class="none">Nothing to do: every finding is fixed or decided.</p>'
-    return f"""<section class="panel" id="todo" role="tabpanel" aria-labelledby="tab-todo">
-<h2>To do</h2><p class="lead">One task per kind of problem, worst first. An alarm counts only when its action reaches someone: a confirmed subscriber or an on-call tool. Each starts with a read-only check, then the
+    return f"""<section class="panel" id="todo" data-tab="findings" data-name="To do" aria-labelledby="todo-h">
+{views(len(todo), count, "todo")}<h2 id="todo-h">To do</h2><p class="lead">One task per kind of problem, worst first. An alarm counts only when its action reaches someone: a confirmed subscriber or an on-call tool. Each starts with a read-only check, then the
 change the owner makes, then the resources it covers. Decide each one in <a href="#findings">All findings</a>, so the
 next review shows only what is new.</p>{body}</section>"""
 
@@ -1474,7 +1575,12 @@ UNUSED = {("IDLE", "volume"): "Unattached EBS volumes", ("IDLE", "address"): "Un
           ("IDLE", "instance"): "Instances stopped 30 days or more", ("IDLE", "load_balancer"): "Idle load balancers",
           ("IDLE", "function"): "Idle functions with provisioned concurrency",
           ("ELB_NO_TARGETS", "load_balancer"): "Load balancers with nothing behind them",
-          ("LAMBDA_PC_UNUSED", "function"): "Provisioned concurrency mostly unused"}
+          ("LAMBDA_PC_UNUSED", "function"): "Provisioned concurrency mostly unused",
+          ("IDLE", "nat_gateway"): "Idle NAT gateways", ("IDLE", "vpc_endpoint"): "Idle interface endpoints",
+          ("ALARM_ORPHANED", "alarm"): "Alarms on resources that are gone",
+          ("APIGW_CACHE_UNUSED", "api"): "API caches nothing hits",
+          ("DDB_CAPACITY_UNUSED", "table"): "Table capacity mostly unused",
+          ("KINESIS_SHARDS_UNUSED", "stream"): "Stream shards mostly unused"}
 
 
 def unused_by_kind(priced):
@@ -1558,18 +1664,17 @@ def cost_panel(cost, report):
     priced = sorted((f for f in open_ if f.get("monthly")), key=lambda f: (-f["monthly"], f["name"]))
     unused_html = (f'<p class="lead">About {money(sum(f["monthly"] for f in priced))} a month, estimated at us-east-1 prices, '
                    'grouped by kind, costliest first.</p>' + unused_groups(priced) if priced else "")
-    split = "; ".join(x for x in (
-        by_rule["IDLE"] and f'{plural(by_rule["IDLE"], "idle resource")} in <a href="#a-{esc(anchor("IDLE"))}">{esc(ACTIONS["IDLE"])}</a>',
-        by_rule["ELB_NO_TARGETS"] and f'{plural(by_rule["ELB_NO_TARGETS"], "load balancer")} in '
-                                      f'<a href="#a-{esc(anchor("ELB_NO_TARGETS"))}">{esc(ACTIONS["ELB_NO_TARGETS"])}</a>') if x)
+    split = "; ".join(f'{plural(n, WASTE[rule])} in <a href="#a-{esc(anchor(rule))}">{esc(ACTIONS[rule])}</a>'
+                      for rule, n in by_rule.items() if n)
     return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">
 <h2>Spend in this region</h2>{spend_html}
 <h2>Savings AWS recommends</h2>{hub_html}
 <h2>Log storage</h2>{logs_html}
 <h2>Paid for, maybe unused</h2>{unused_html}<p class="lead">{f'{idle} idle or empty: {split}.' if idle else "No idle resource found."}
-Reviewed here: idle functions, queues, services and load balancers, unused provisioned concurrency, instances stopped for
-30 days or more, unattached EBS volumes and unused Elastic IPs. Instance and database rightsizing and NAT gateways: Cost
-Optimization Hub.</p></section>"""
+Reviewed here: idle functions, queues, services, load balancers, NAT gateways and interface endpoints; unused provisioned
+concurrency, table capacity and stream shards; API caches nothing hits; alarms on deleted resources; instances stopped for
+30 days or more, unattached EBS volumes and unused Elastic IPs. Instance and database rightsizing: Cost Optimization
+Hub.</p></section>"""
 
 
 def security_panel(security):
@@ -1598,8 +1703,11 @@ def security_panel(security):
                 + (f'<table><thead><tr><th>Check</th><th>Resource</th><th>Severity</th><th>Fix</th></tr></thead>'
                    f'<tbody{paged(PAGE["findings"], len(security["findings"]))}>{rows}</tbody></table>'
                    if rows else '<p class="none">No failed check in this region.</p>'))
-    return f"""<section class="panel" id="security" role="tabpanel" aria-labelledby="tab-security">
-<h2>Security</h2>{body}</section>"""
+    # without a scan there is no tab: the partial-view line says so and links here
+    head = ('role="tabpanel" aria-labelledby="tab-security"' if security["status"] == "ok" else
+            'data-tab="start" data-name="Security" aria-labelledby="security-h"')
+    return f"""<section class="panel" id="security" {head}>
+{'' if security["status"] == "ok" else '<p class="views"><a href="#start">Back to Start here</a></p>'}<h2 id="security-h">Security</h2>{body}</section>"""
 
 
 # The question an investigation of each failure starts from; the rest of the request is the finding's own evidence.
@@ -1703,7 +1811,7 @@ def finding_row(f, today, report=None):
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
 
 
-def findings_panel(open_, today, report):
+def findings_panel(open_, today, report, harm="", tasks=0):
     types = sorted({f["type"] for f in open_})
     tier_options = "".join(f'<option value="{t}">{esc(TIERS[t][0])}</option>' for t in ORDER)
     type_options = "".join(f'<option value="{esc(t)}">{esc(TYPE_NAMES.get(t, t))}</option>' for t in types)
@@ -1716,19 +1824,21 @@ def findings_panel(open_, today, report):
                        for (value, label), n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][1])))
     kinds, owners = {}, {}
     for f in open_:
-        kinds[f["rule"], f["title"]] = kinds.get((f["rule"], f["title"]), 0) + 1
+        label = report["rules"][f["rule"]]["title"]  # IDLE titles differ by type: one option for the rule
+        kinds[f["rule"], label] = kinds.get((f["rule"], label), 0) + 1
         owners[f["owner"], f["owner"]] = owners.get((f["owner"], f["owner"]), 0) + 1
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
-draft in this page until you copy the baseline and save it as baseline.json next to the snapshot.</p>
-<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
+draft in this page until you copy the baseline and save it as baseline.json next to the snapshot. Filter the list to
+decide in bulk.</p>
+{harm}{views(tasks, len(open_), 'findings')}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
 <select id="tier" aria-label="Filter by harm"><option value="">Any harm</option>{tier_options}</select>
 <select id="type" aria-label="Filter by type"><option value="">Any type</option>{type_options}</select>
 <select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
 <select id="owner" aria-label="Filter by owner"><option value="">Any owner</option>{options(owners)}</select>
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
-<button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="status small"></span></div>
+<button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="copy-status small"></span></div>
 <div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
 <input id="bulk-owner" placeholder="owner" aria-label="Owner for the findings shown">
 <button class="btn" type="button" id="bulk-set-owner">Set owner where empty</button>
@@ -1738,7 +1848,7 @@ draft in this page until you copy the baseline and save it as baseline.json next
 <p class="small">Fills drafts in every row the filters show, on all pages. A row that already has a decision keeps it,
 and a row with no owner is skipped. Nothing is saved until you copy the baseline.</p></div>
 <div class="rows"><div class="rowhead" aria-hidden="true"><span></span><span></span><span>Finding</span><span>Resource</span>
-<span>Last failure</span><span>Likely owner</span><span>Decision</span></div>
+<span>Last failure or cost</span><span>Likely owner</span><span>Decision</span></div>
 <div id="rows"{paged(PAGE['findings'], len(open_))}>{rows}</div></div>
 {'' if open_ else '<p class="none">No open findings.</p>'}
 <script type="application/json" id="finding-index">{index}</script></section>"""
@@ -1768,8 +1878,9 @@ def blind_panel(report):
                    f"<td>{esc(r['status'])} {esc(r['code'])}, {plural(r['count'], 'call')}</td></tr>" for r in report["coverage"]) or \
         '<tr><td colspan="3" class="none">Every call this review makes was allowed.</td></tr>'
     managed = "".join(f"<li>{esc(name)}</li>" for name in report["aws_managed"]) or '<li class="none">None.</li>'
-    return f"""<section class="panel" id="blind" role="tabpanel" aria-labelledby="tab-blind">
-<h2>What this review can't see</h2><p class="lead">Each denied call hides something. Nothing here counts as a pass where
+    return f"""<section class="panel" id="blind" data-tab="start" data-name="Can't see" aria-labelledby="blind-h">
+<p class="views"><a href="#start">Back to Start here</a></p>
+<h2 id="blind-h">What this review can't see</h2><p class="lead">Each denied call hides something. Nothing here counts as a pass where
 its call was denied; ask the account owner, or for read access to that API.</p>
 <table><thead><tr><th>What it hides</th><th>Access to ask for</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>
 {access_request(report)}
@@ -1799,7 +1910,7 @@ this report was loaded with and your new ones, so save it over the old baseline.
 scoped to a tag, workload or stack copies only the new ones: add them to the file's findings.</li>
 <li>Run the review again with <code>--baseline baseline.json</code>. Those findings leave All findings and are listed
 below as loaded from the baseline.</li></ol>
-<p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="status small"></span></p>
+<p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="copy-status small"></span></p>
 <h3 style="margin-top:22px">Loaded from the baseline ({len(baselined)})</h3><ul>{baselined_html}</ul>
 <h3>Decisions that matched nothing ({len(report['retired'])})</h3><p class="small">This caller could read the
 resource's service, and the finding is gone: the resource is fixed or deleted. Remove these from baseline.json.</p>
@@ -1843,11 +1954,11 @@ def page(report):
     live = report.get("monitoring", [])
     gaps = sum(1 for r in live if any(c[1] == "gap" for c in r["cells"]))
     idle = sum(f.get("monthly") or 0 for f in open_)
-    tabs = [("start", "Start here", ""), ("todo", "To do", len(todo)),
+    tabs = [("start", "Start here", ""),
             ("monitoring", "Monitoring", f"{gaps} / {len(live)}" if live else 0), ("workloads", "Workloads",
              sum(1 for g in report["workloads"] if g["name"] != ALONE)), ("cost", "Cost", f"~${idle:,.0f}/mo" if idle else ""),
-            ("security", "Security", len(security["findings"]) if security["status"] == "ok" else "not imported"),
-            ("findings", "All findings", len(open_)), ("blind", "Can't see", len(report["coverage"])), ("decisions", "Decisions", "")]
+            *([("security", "Security", len(security["findings"]))] if security["status"] == "ok" else []),
+            ("findings", "All findings", len(open_)), ("decisions", "Decisions", "")]
     nav = "".join(f'<button type="button" role="tab" id="tab-{key}" data-panel="{key}" aria-controls="{key}">{esc(label)}'
                   f'{f"<span class=c>{esc(count)}</span>" if count != "" else ""}</button>' for key, label, count in tabs)
     tools = ", ".join(f"{esc(k)} {esc(v)}" for k, v in sorted(report["tools"].items()))
@@ -1860,16 +1971,16 @@ def page(report):
 <p class="where">Account {esc(report['account'])} · {esc(report['region'])} · read {esc(today)} as {esc(caller_kind(report['caller']))} ·
 {plural(sum(report['resources'].values()), 'resource')} · failures checked over {report['window_days']} days.
 Contains account details: keep this file private.</p>{scope_line(report)}
-{summary_table(open_, report, counts)}{triage_bar(counts)}</div></header>
+{status_line(open_, report)}</div></header>
 <div class="tabbar"><div class="wrap"><nav class="tabs" role="tablist" aria-label="Report sections">{nav}</nav></div></div>
 <main class="wrap"><textarea id="out" aria-label="Copied text"></textarea>
 {overview(open_, report, todo, report['workloads'])}
-{todo_panel(todo, report)}
 {monitoring_panel(report.get("monitoring", []))}
 {workloads_panel(report['workloads'], report['rules'])}
 {cost_panel(report['cost'], report)}
 {security_panel(security)}
-{findings_panel(open_, today, report)}
+{findings_panel(open_, today, report, summary_table(open_, report, counts) + triage_bar(counts), len(todo))}
+{todo_panel(todo, report, len(open_))}
 {blind_panel(report)}
 {decisions_panel(findings, report)}
 <p class="small">Traffic window {report['window_days']} days. Runtime dates read {esc(report['runtimes_read'])}. {tools}.</p>

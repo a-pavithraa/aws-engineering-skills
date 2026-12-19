@@ -60,6 +60,10 @@ STREAM_SOURCES = (":kinesis:", ":dynamodb:")
 CONNECT_METRICS = (("VoiceCalls", "CallsPerInterval", "Maximum"), ("VoiceCalls", "ThrottledCalls", "Sum"),
                    ("VoiceCalls", "CallsBreachingConcurrencyQuota", "Sum"), ("Chats", "ConcurrentActiveChats", "Maximum"))
 GLOBAL = {"ce": "us-east-1", "cost-optimization-hub": "us-east-1"}  # these APIs answer only in us-east-1
+# Billed by the hour whether used or not: what shows they are used. Interface endpoint metrics need all four dimensions.
+DDB_METRICS = ("ConsumedReadCapacityUnits", "ConsumedWriteCapacityUnits")
+ENDPOINT_DIMENSIONS = (("Endpoint Type", "VpcEndpointType"), ("Service Name", "ServiceName"),
+                       ("VPC Endpoint Id", "VpcEndpointId"), ("VPC Id", "VpcId"))
 
 
 def bucket_region(constraint):
@@ -119,16 +123,18 @@ class Collector:
         self.calls = []
         self.lock = threading.Lock()  # each() calls from 8 threads; a boto3 session is not thread-safe
 
-    def client(self, service):
+    def client(self, service, region=None):
+        key = service if region in (None, self.region) else (service, region)
         with self.lock:
-            if service not in self.clients:
-                self.clients[service] = self.session.client(service, region_name=GLOBAL.get(service, self.region),
-                                                            config=self.config)
-            return self.clients[service]
+            if key not in self.clients:
+                self.clients[key] = self.session.client(service, region_name=region or GLOBAL.get(service, self.region),
+                                                        config=self.config)
+            return self.clients[key]
 
-    def call(self, service, operation, **params):
+    def call(self, service, operation, home=None, **params):
+        """home: the region to ask, when the resource lives in another one (a multi-region trail)."""
         record = {"service": service, "operation": operation, "params": params, "status": "ok", "pages": []}
-        client = self.client(service)
+        client = self.client(service, home)
         try:
             if client.can_paginate(operation):
                 record["pages"] = [clean(page) for page in client.get_paginator(operation).paginate(**params)]
@@ -165,6 +171,16 @@ class Collector:
             if operation == "describe_stacks":
                 stacks = sorted(s["StackName"] for s in self.items(record, "Stacks"))
                 self.each(lambda s: self.call("cloudformation", "list_stack_resources", StackName=s), stacks)
+            if operation == "describe_trails":  # shadow trails included: a multi-region trail records here too
+                trails = sorted((t["TrailARN"], t.get("HomeRegion")) for t in self.items(record, "trailList"))
+                for operation, key in (("get_event_selectors", "TrailName"), ("get_trail_status", "Name")):
+                    self.each(lambda t, op=operation, k=key: self.call("cloudtrail", op, home=t[1], **{k: t[0]}), trails)
+            if operation == "get_rest_apis":
+                rest = sorted(a["id"] for a in self.items(record, "items"))
+                self.each(lambda a: self.call("apigateway", "get_stages", restApiId=a), rest)
+            if operation == "list_tables":
+                tables = sorted(self.items(record, "TableNames"))
+                self.each(lambda t: self.call("dynamodb", "describe_table", TableName=t), tables)
         self.call("resourcegroupstaggingapi", "get_resources")
 
         functions = self.items(self.call("lambda", "list_functions"), "Functions")
@@ -224,8 +240,12 @@ class Collector:
         balancers = self.items(self.call("elbv2", "describe_load_balancers"), "LoadBalancers")
         groups = sorted(g["TargetGroupArn"] for g in self.items(self.call("elbv2", "describe_target_groups"), "TargetGroups"))
         self.each(lambda g: self.call("elbv2", "describe_target_health", TargetGroupArn=g), groups)
-        for operation in ("describe_instances", "describe_volumes", "describe_addresses"):
+        for operation in ("describe_instances", "describe_volumes", "describe_addresses", "describe_nat_gateways",
+                          "describe_vpc_endpoints"):
             self.call("ec2", operation)
+        streams = sorted(s["StreamName"] for s in self.items(self.call("kinesis", "list_streams"), "StreamSummaries")
+                         if s.get("StreamModeDetails", {}).get("StreamMode") != "ON_DEMAND")
+        self.each(lambda s: self.call("kinesis", "describe_stream_summary", StreamName=s), streams)
         self.costs()
 
         # daily buckets start at midnight UTC, so a value's date is the day it happened
@@ -241,8 +261,31 @@ class Collector:
         self.metrics(names, queue_names, aliases, balancers, topics, start, end, rules, instances, machines, apis, streamed)
         return identity, queues
 
+    def waste_metrics(self):
+        """(namespace, metric, stat, label, dimensions) for what is billed by the hour: cached API stages, provisioned
+        tables and streams, NAT gateways and interface endpoints."""
+        names = {a["id"]: a["name"] for a in self.items(self.find("apigateway", "get_rest_apis"), "items")}
+        wanted = [("AWS/ApiGateway", "CacheHitCount", "Sum", f"{names.get(c['params']['restApiId'], '')}/{stage['stageName']}",
+                   [{"Name": "ApiName", "Value": names.get(c["params"]["restApiId"], "")}, {"Name": "Stage", "Value": stage["stageName"]}])
+                  for c in self.calls if c["operation"] == "get_stages" for stage in self.items(c, "item")
+                  if stage.get("cacheClusterEnabled")]
+        wanted += [("AWS/DynamoDB", metric, "Sum", table["TableName"], [{"Name": "TableName", "Value": table["TableName"]}])
+                   for c in self.calls if c["operation"] == "describe_table" and c["status"] == "ok"
+                   for table in [c["pages"][0].get("Table", {})]
+                   if table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED") == "PROVISIONED"
+                   for metric in DDB_METRICS]
+        wanted += [("AWS/Kinesis", "IncomingBytes", "Sum", c["params"]["StreamName"], [{"Name": "StreamName", "Value": c["params"]["StreamName"]}])
+                   for c in self.calls if c["operation"] == "describe_stream_summary"]
+        wanted += [("AWS/NATGateway", "BytesOutToDestination", "Sum", g["NatGatewayId"], [{"Name": "NatGatewayId", "Value": g["NatGatewayId"]}])
+                   for g in self.items(self.find("ec2", "describe_nat_gateways"), "NatGateways") if g.get("State") == "available"]
+        wanted += [("AWS/PrivateLinkEndpoints", "BytesProcessed", "Sum", e["VpcEndpointId"],
+                    [{"Name": name, "Value": e[key]} for name, key in ENDPOINT_DIMENSIONS])
+                   for e in self.items(self.find("ec2", "describe_vpc_endpoints"), "VpcEndpoints")
+                   if e.get("VpcEndpointType") == "Interface" and e.get("State", "").lower() == "available"]
+        return sorted(wanted, key=lambda w: (w[0], w[1], w[3]))
+
     def find(self, service, operation):
-        return next(c for c in self.calls if (c["service"], c["operation"]) == (service, operation))
+        return next((c for c in self.calls if (c["service"], c["operation"]) == (service, operation)), {"pages": []})
 
     def costs(self):
         enrolment = self.call("cost-optimization-hub", "list_enrollment_statuses")
@@ -286,6 +329,7 @@ class Collector:
         # whether an alarm topic delivered anything: a confirmed subscriber is a route, not proof anyone was told
         wanted += [("AWS/SNS", metric, "Sum", arn.rsplit(":", 1)[-1], [{"Name": "TopicName", "Value": arn.rsplit(":", 1)[-1]}])
                    for arn in topics for metric in ("NumberOfNotificationsDelivered", "NumberOfNotificationsFailed")]
+        wanted += self.waste_metrics()
         for lb in sorted(balancers, key=lambda b: b["LoadBalancerArn"]):
             if lb.get("Type") in LB_METRICS:
                 namespace, metric = LB_METRICS[lb["Type"]]
@@ -307,26 +351,35 @@ def list_regions(session):
         regions = sorted(r["RegionName"] for r in session.client("ec2", region_name="us-east-1").describe_regions()["Regions"])
     except ClientError:
         regions = session.get_available_regions("lambda")
-    probes = (("lambda", "list_functions", {"MaxItems": 50}, "Functions"), ("sqs", "list_queues", {"MaxResults": 50}, "QueueUrls"),
-              ("ecs", "list_clusters", {"maxResults": 50}, "clusterArns"), ("logs", "describe_log_groups", {"limit": 50}, "logGroups"),
-              ("ec2", "describe_instances", {"MaxResults": 50}, "Reservations"),
-              ("elbv2", "describe_load_balancers", {"PageSize": 50}, "LoadBalancers"),
-              ("stepfunctions", "list_state_machines", {"maxResults": 50}, "stateMachines"))
-    columns = [service for service, _, _, _ in probes]
+    # (column, service, operation, params, key); a region holding only a NAT gateway or a table still bills
+    probes = (("lambda", "lambda", "list_functions", {"MaxItems": 50}, "Functions"),
+              ("sqs", "sqs", "list_queues", {"MaxResults": 50}, "QueueUrls"),
+              ("ecs", "ecs", "list_clusters", {"maxResults": 50}, "clusterArns"),
+              ("logs", "logs", "describe_log_groups", {"limit": 50}, "logGroups"),
+              ("ec2", "ec2", "describe_instances", {"MaxResults": 50}, "Reservations"),
+              ("elbv2", "elbv2", "describe_load_balancers", {"PageSize": 50}, "LoadBalancers"),
+              ("stepfunctions", "stepfunctions", "list_state_machines", {"maxResults": 50}, "stateMachines"),
+              ("nat", "ec2", "describe_nat_gateways", {"MaxResults": 50, "Filter": [{"Name": "state", "Values": ["available"]}]},
+               "NatGateways"),
+              ("endpoints", "ec2", "describe_vpc_endpoints",
+               {"MaxResults": 50, "Filters": [{"Name": "vpc-endpoint-type", "Values": ["Interface"]}]}, "VpcEndpoints"),
+              ("dynamodb", "dynamodb", "list_tables", {"Limit": 50}, "TableNames"),
+              ("kinesis", "kinesis", "list_streams", {"Limit": 50}, "StreamNames"))
+    columns = [column for column, *_ in probes]
 
     # clients are made here, not in the threads: a boto3 session is not thread-safe
     clients = {(service, region): session.client(service, region_name=region)
-               for region in regions for service, _, _, _ in probes}
+               for region in regions for _, service, *_ in probes}
 
     def count(region):
         row = {}
-        for service, operation, params, key in probes:
+        for column, service, operation, params, key in probes:
             try:
                 found = len(getattr(clients[service, region], operation)(**params).get(key, []))
-                row[service] = f"{found}+" if found == 50 else str(found)
+                row[column] = f"{found}+" if found == 50 else str(found)
             except (ClientError, botocore.exceptions.BotoCoreError) as error:
                 code = getattr(error, "response", {}).get("Error", {}).get("Code", type(error).__name__)
-                row[service] = "denied" if code in DENIED else "?"
+                row[column] = "denied" if code in DENIED else "?"
         return region, row
 
     s3 = session.client("s3")

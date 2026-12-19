@@ -199,6 +199,22 @@ class Ec2Test(unittest.TestCase):
         self.assertIn("vol-root is attached to arv-old-box", render.connections(box))
 
 
+    def test_idle_says_what_is_unused_and_what_it_costs(self):
+        data = snapshot("admin")
+        inject(data, "ec2", "describe_addresses", [{"Addresses": [{"AllocationId": "eipalloc-1", "PublicIp": "52.14.0.9"}]}])
+        inject(data, "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {"InstanceId": "i-old", "State": {"Name": "stopped"}, "Tags": [{"Key": "Name", "Value": "arv-old-box"}],
+             "StateTransitionReason": "User initiated (2026-09-01 10:00:00 GMT)"}]}]}])
+        report = review.build(data)
+        idle = {f["name"]: f for f in report["findings"] if f["rule"] == "IDLE"}
+        self.assertEqual("Elastic IP not attached to anything", idle["52.14.0.9"]["title"])
+        self.assertEqual(("Instance stopped 30 days or more", "stopped 2026-09-01"),
+                         (idle["arv-old-box"]["title"], idle["arv-old-box"]["since"]))
+        self.assertEqual("$3.60 a month", render.last_failure(idle["52.14.0.9"], report["collected_at"][:10]))
+        page = render.page(report)
+        self.assertEqual(1, page.count('<option value="IDLE">'))  # one filter for the rule, whatever the titles
+        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", page)  # a long command scrolls in its step
+
 class FalseIdleTest(unittest.TestCase):
     def test_the_log_group_of_an_aws_managed_function_is_not_orphaned(self):
         data = snapshot("admin")
@@ -240,6 +256,127 @@ class LoadBalancerTest(unittest.TestCase):
         self.assertEqual(1, failing["tier"])
         self.assertIn("1 target(s), none healthy (unhealthy)", failing["detail"])
 
+
+
+def daily(series):
+    """Metric results, one value a day from 1 Dec, per label (namespace|metric|stat|name)."""
+    return [{"Label": label, "Timestamps": [f"2026-12-0{i + 1} 00:00:00+00:00" for i in range(len(values))], "Values": values}
+            for label, values in series.items()]
+
+
+class WasteTest(unittest.TestCase):
+    """Billed by the hour whether used or not."""
+    def found(self, data, rule):
+        return {f["name"]: f for f in review.build(data)["findings"] if f["rule"] == rule}
+
+    def test_a_nat_gateway_and_an_interface_endpoint_without_traffic_are_idle(self):
+        data = snapshot("admin")
+        inject(data, "ec2", "describe_nat_gateways", [{"NatGateways": [
+            {"NatGatewayId": "nat-quiet", "State": "available", "Tags": [{"Key": "Name", "Value": "arv-nat-quiet"}]},
+            {"NatGatewayId": "nat-busy", "State": "available", "Tags": [{"Key": "Name", "Value": "arv-nat-busy"}]},
+            {"NatGatewayId": "nat-gone", "State": "deleted"}]}])
+        inject(data, "ec2", "describe_vpc_endpoints", [{"VpcEndpoints": [
+            {"VpcEndpointId": "vpce-ssm", "VpcEndpointType": "Interface", "State": "Available", "VpcId": "vpc-1",
+             "ServiceName": "com.amazonaws.us-west-2.ssm", "SubnetIds": ["subnet-a", "subnet-b"]},
+            {"VpcEndpointId": "vpce-s3", "VpcEndpointType": "Gateway", "State": "Available", "VpcId": "vpc-1",
+             "ServiceName": "com.amazonaws.us-west-2.s3"}]}])
+        metrics(data, daily({"AWS/NATGateway|BytesOutToDestination|Sum|nat-busy": [5e6]}))
+        idle = self.found(data, "IDLE")
+        self.assertEqual((5, 32.85), (idle["arv-nat-quiet"]["tier"], idle["arv-nat-quiet"]["monthly"]))
+        self.assertEqual(14.6, idle["vpce-ssm"]["monthly"])
+        self.assertIn("com.amazonaws.us-west-2.ssm: 0 bytes", idle["vpce-ssm"]["detail"])
+        self.assertFalse({"arv-nat-busy", "nat-gone", "vpce-s3"} & set(idle))
+        self.assertIn("Idle NAT gateways", render.unused_groups([f for f in review.build(data)["findings"] if f.get("monthly")]))
+
+    def test_an_api_cache_nothing_hits_is_billed_for_nothing(self):
+        data = snapshot("admin")
+        inject(data, "apigateway", "get_stages", [{"item": [
+            {"stageName": "prod", "cacheClusterEnabled": True, "cacheClusterSize": "0.5"},
+            {"stageName": "live", "cacheClusterEnabled": True, "cacheClusterSize": "1.6"},
+            {"stageName": "dev", "cacheClusterEnabled": False}]}], restApiId="bt3djanzdl")
+        metrics(data, daily({"AWS/ApiGateway|CacheHitCount|Sum|arv-rest-api/live": [12.0]}))
+        [cache] = [f for f in review.build(data)["findings"] if f["rule"] == "APIGW_CACHE_UNUSED"]
+        self.assertEqual(("arv-rest-api", 4, 14.6), (cache["name"], cache["tier"], cache["monthly"]))
+        self.assertIn("stage prod: 0.5 GB cache, 0 cache hits", cache["detail"])
+        self.assertIn("Name=ApiName,Value=arv-rest-api Name=Stage,Value=prod", cache["repro"])
+
+    def test_provisioned_table_capacity_is_judged_read_and_write_apart(self):
+        data = snapshot("admin")
+        for name, mode, read, write in (("arv-desk-sessions", "PROVISIONED", 100, 50), ("arv-stream-src", "PAY_PER_REQUEST", 0, 0)):
+            data["calls"].append({"service": "dynamodb", "operation": "describe_table", "params": {"TableName": name},
+                                  "status": "ok", "pages": [{"Table": {
+                                      "TableName": name, "TableArn": f"arn:aws:dynamodb:us-west-2:111122223333:table/{name}",
+                                      "BillingModeSummary": {"BillingMode": mode},
+                                      "ProvisionedThroughput": {"ReadCapacityUnits": read, "WriteCapacityUnits": write}}}]})
+        metrics(data, daily({"AWS/DynamoDB|ConsumedReadCapacityUnits|Sum|arv-desk-sessions": [86400 * 2.0, 86400 * 5.0],
+                         "AWS/DynamoDB|ConsumedWriteCapacityUnits|Sum|arv-desk-sessions": [86400 * 40.0]}))
+        found = self.found(data, "DDB_CAPACITY_UNUSED")
+        self.assertEqual({"arv-desk-sessions"}, set(found))
+        self.assertEqual(9.02, found["arv-desk-sessions"]["monthly"])  # 100 read units at 5 %; writes at 80 % are fine
+        self.assertIn("100 read units, busiest day averaged 5%", found["arv-desk-sessions"]["detail"])
+        self.assertNotIn("write units", found["arv-desk-sessions"]["detail"])
+
+    def test_stream_shards_beyond_the_busiest_day_and_streams_nobody_writes_to(self):
+        data = snapshot("admin")
+        data["calls"] = [c for c in data["calls"] if c["operation"] != "describe_stream_summary"]
+        for name, shards in (("arv-wide", 4), ("arv-silent", 1), ("arv-small", 1)):
+            data["calls"].append({"service": "kinesis", "operation": "describe_stream_summary", "params": {"StreamName": name},
+                                  "status": "ok", "pages": [{"StreamDescriptionSummary": {
+                                      "StreamName": name, "StreamARN": f"arn:aws:kinesis:us-west-2:111122223333:stream/{name}",
+                                      "OpenShardCount": shards, "StreamModeDetails": {"StreamMode": "PROVISIONED"}}}]})
+        metrics(data, daily({"AWS/Kinesis|IncomingBytes|Sum|arv-wide": [0.4 * review.SHARD_BYTES_DAY],
+                         "AWS/Kinesis|IncomingBytes|Sum|arv-small": [1e6]}))
+        found = self.found(data, "KINESIS_SHARDS_UNUSED")
+        self.assertEqual({"arv-wide", "arv-silent"}, set(found))
+        self.assertEqual(32.85, found["arv-wide"]["monthly"])  # 4 shards at 10 %: one carries it
+        self.assertIn("1 would carry it", found["arv-wide"]["detail"])
+        self.assertEqual(10.95, found["arv-silent"]["monthly"])
+
+    def test_a_second_trail_recording_the_same_management_events_is_billed(self):
+        data = snapshot("admin")
+        trails = {"org": {"IsOrganizationTrail": True, "IsMultiRegionTrail": True, "HomeRegion": "us-east-1"},
+                  "arv-team": {"HomeRegion": "us-west-2"}, "arv-stopped": {"HomeRegion": "us-west-2"},
+                  "arv-data-only": {"HomeRegion": "us-west-2"}}
+        arns = {n: f"arn:aws:cloudtrail:{t['HomeRegion']}:111122223333:trail/{n}" for n, t in trails.items()}
+        inject(data, "cloudtrail", "describe_trails", [{"trailList": [{"Name": n, "TrailARN": arns[n], **t} for n, t in trails.items()]}])
+        selectors = {"org": {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]},
+                     "arv-team": {"AdvancedEventSelectors": [{"FieldSelectors": [
+                         {"Field": "eventCategory", "Equals": ["Management"]}, {"Field": "readOnly", "Equals": ["false"]}]}]},
+                     "arv-stopped": {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]},
+                     "arv-data-only": {"EventSelectors": [{"IncludeManagementEvents": False, "ReadWriteType": "All"}]}}
+        for name in trails:
+            data["calls"].append({"service": "cloudtrail", "operation": "get_event_selectors", "params": {"TrailName": arns[name]},
+                                  "status": "ok", "pages": [selectors[name]]})
+            data["calls"].append({"service": "cloudtrail", "operation": "get_trail_status", "params": {"Name": arns[name]},
+                                  "status": "ok", "pages": [{"IsLogging": name != "arv-stopped"}]})
+        found = self.found(data, "CLOUDTRAIL_DUPLICATE")
+        self.assertEqual({"arv-team"}, set(found))
+        self.assertIn("its write management events are also recorded by org", found["arv-team"]["detail"])
+        self.assertEqual(4, found["arv-team"]["tier"])
+
+    def test_an_alarm_left_behind_by_a_deleted_resource(self):
+        data = snapshot("admin")
+        alarms = next(c for c in data["calls"] if c["operation"] == "describe_alarms")
+        base = {"StateValue": "INSUFFICIENT_DATA", "StateUpdatedTimestamp": "2026-08-01T00:00:00+00:00", "Period": 300,
+                "Namespace": "AWS/Lambda", "MetricName": "Errors", "AlarmActions": []}
+        for name, function in (("arv-gone-errors", "arv-deleted"), ("arv-quiet-errors", "arv-good"),
+                               ("arv-edge-errors", "us-east-1.arv-edge")):
+            alarms["pages"][0]["MetricAlarms"].append({**base, "AlarmName": name, "AlarmArn": f"arn:aws:cloudwatch:us-west-2:111122223333:alarm:{name}",
+                                                       "Dimensions": [{"Name": "FunctionName", "Value": function}]})
+        found = self.found(copy.deepcopy(data), "ALARM_ORPHANED")
+        self.assertEqual({"arv-gone-errors"}, set(found))
+        self.assertEqual((5, 0.1), (found["arv-gone-errors"]["tier"], found["arv-gone-errors"]["monthly"]))
+        self.assertIn("watches FunctionName arv-deleted, which no longer exists; waiting for data since 2026-08-01",
+                      found["arv-gone-errors"]["detail"])
+        self.assertEqual({}, self.found(deny(data, "lambda", "list_functions"), "ALARM_ORPHANED"))
+
+    def test_a_lifecycle_that_keeps_old_versions_and_unfinished_uploads(self):
+        data = snapshot("admin")
+        lifecycle = next(c for c in data["calls"] if c["operation"] == "get_bucket_lifecycle_configuration" and c["status"] == "ok")
+        lifecycle["pages"] = [{"Rules": [{"ID": "expire", "Status": "Enabled", "Expiration": {"Days": 365}}]}]
+        [gap] = self.found(data, "S3_LIFECYCLE_GAPS").values()
+        self.assertEqual("versioning enabled and no rule expires old versions; no rule aborts unfinished multipart uploads",
+                         gap["detail"])
 
 class DeliveryTest(unittest.TestCase):
     """A confirmed subscriber is a route; only the topic's delivery metrics show a message left AWS."""
@@ -825,7 +962,7 @@ class ServeTest(unittest.TestCase):
         buttons = re.findall(r'class="btn agent ask-why" type="button" hidden data-quote="([^"]*)" data-finding="([^"]*)"', page)
         self.assertEqual(1, len(buttons))  # this report has no conclusions; BriefTest covers theirs
         header = page.split("<h1>", 1)[1].split("</header>", 1)[0]
-        self.assertIn("ask-why", header.split('<tr class="t1">', 1)[1].split("</tr>", 1)[0])
+        self.assertIn("ask-why", header.split('data-tier="1"', 1)[1].split("</p>", 1)[0])
         quote, finding = buttons[0]
         self.assertIn("failing, nobody alerted", html.unescape(quote))
         note = {"kind": "annotation", "quote": html.unescape(quote), "where": "Report headline", "finding": html.unescape(finding),
@@ -938,12 +1075,15 @@ class BriefTest(unittest.TestCase):
         plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
         report = review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=self.brief(plain))
         page = render.page(report)
-        self.assertLess(page.index("What the agent concluded"), page.index("Do these first"))
+        start = page.split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
+        self.assertLess(start.index("What the agent concluded"), start.index("Workloads at risk"))
+        self.assertNotIn("Do these first", start)  # one priority list: the agent's replaces the report's
+        self.assertIn("Do these first", render.page(plain).split('id="start"', 1)[1].split('id="monitoring"', 1)[0])
         self.assertIn("Nothing alerts when arv-desk-jobs backs up", page)
         self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", page)
         self.assertIn("What the agent concluded", render.summary(report))
         self.assertNotIn("What the agent concluded", render.page(plain))
-        brief = page.split("What the agent concluded", 1)[1].split("Do these first")[0]
+        brief = page.split("What the agent concluded", 1)[1].split("</section>")[0]
         [(quote, finding)] = re.findall(r'data-quote="([^"]*)" data-finding="([^"]*)">Ask why</button>', brief)
         self.assertTrue(html.unescape(quote).startswith("Nothing alerts when arv-desk-jobs backs up."))
         rule, _, arn = html.unescape(finding).partition(" ")
@@ -956,8 +1096,16 @@ class BriefTest(unittest.TestCase):
                 report = review.build(snapshot(name), brief=brief)
                 page = render.page(report)
                 self.assertEqual(3, page.count('<details class="concl fold"'))
-                # the first conclusion is open, the rest fold to a line; a check scrolls in the shared command box
-                self.assertEqual(1, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                # every conclusion folds to a line; a check scrolls in the shared command box
+                self.assertEqual(0, len(re.findall(r'<details class="concl fold"[^>]* open>', page)))
+                # no failing, unalerted resource is hidden by the conclusions: each is cited or named under them
+                cited = {c.split(" ", 1)[1] for d in brief["decisions"] for c in d["cites"]}
+                named = re.findall(r'>([^<]+)</a>', page.split('<p class="uncited">', 1)[1].split("</p>", 1)[0]) \
+                    if '<p class="uncited">' in page else []
+                failing = {f["arn"]: f["name"] for f in report["findings"] if f["tier"] == 1 and not f.get("baselined")}
+                self.assertEqual(sorted(n for a, n in failing.items() if a not in cited), sorted(named))
+                if name == "client_shaped":
+                    self.assertEqual(["arv-flow-failing"], named)
                 self.assertEqual(3, page.count('<dt>Check</dt><dd><div class="cmdline">'))
                 for decision in brief["decisions"]:
                     for cite in decision["cites"]:
@@ -968,6 +1116,25 @@ class BriefTest(unittest.TestCase):
                 self.assertIn('<dt>If</dt><dd><b>The queue is empty:</b> reconcile the original three anyway.', page)
                 self.assertEqual([f["tier"] for f in review.build(snapshot(name))["findings"]],
                                  [f["tier"] for f in report["findings"]])
+
+    def test_a_question_without_decisions_keeps_the_reports_own_priorities(self):
+        plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
+        asked = {"decisions": [], "question": self.brief(plain)["question"]}
+        start = render.page(review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=asked))
+        start = start.split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
+        self.assertIn("Do these first", start)
+        self.assertNotIn("What the agent concluded", start)
+        self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", start)
+
+    def test_what_is_not_urgent_is_one_line_under_the_priorities(self):
+        report = review.build(snapshot("client_shaped"))
+        open_ = [f for f in report["findings"] if not f.get("baselined")]
+        start = render.page(report).split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
+        line = html.unescape(re.sub(r"<[^>]+>", "", start.split('<p class="lower">', 1)[1].split("</p>", 1)[0]))
+        for tier in (4, 5, 0):
+            self.assertIn(f'{sum(1 for f in open_ if f["tier"] == tier)} {render.TIERS[tier][0].lower()}', line)
+        self.assertIn(render.money(sum(f.get("monthly") or 0 for f in open_)), line)
+        self.assertLess(start.index("Do these first"), start.index('<p class="lower">'))
 
     def test_start_here_says_what_was_not_read_before_any_conclusion(self):
         for name, denied in (("admin", None), ("client_shaped", "8 kinds of call denied")):
@@ -1137,6 +1304,14 @@ class SecurityTest(unittest.TestCase):
                 "resources": [{"uid": "arn:aws:lambda:us-west-2:111122223333:function:arv-worker", "name": "arv-worker",
                                "region": region}]}
 
+    def test_the_security_tab_appears_only_with_a_scan(self):
+        page = render.page(review.build(snapshot("admin"), prowler=[self.prowler("awslambda_function_url_public")]))
+        self.assertIn('role="tab" id="tab-security"', page)
+        self.assertIn('id="security" role="tabpanel" aria-labelledby="tab-security"', page)
+        plain = render.page(review.build(snapshot("admin")))
+        self.assertNotIn('id="tab-security"', plain)
+        self.assertIn('No security scan imported (<a href="#security">how to add it</a>)', plain)
+
     def test_failed_checks_in_this_region_not_answered_here(self):
         prowler = [self.prowler("awslambda_function_url_public"), self.prowler("awslambda_function_no_dead_letter_queue"),
                    self.prowler("s3_bucket_public_access", status="PASS"), self.prowler("iam_root_mfa", region="us-east-1")]
@@ -1242,6 +1417,11 @@ class ReportAccuracyTest(unittest.TestCase):
         self.assertEqual(f"{count} failing, nobody alerted", self.head(plain))
         self.assertEqual(f"{count} failing, nobody alerted ({len({f['arn'] for f in failing})} deferred by a decision)",
                          self.head(deferred))
+        # with every failure deferred the headline names Decisions, where they are, not an empty filtered list
+        status = render.status_line([f for f in deferred["findings"] if not f.get("baselined")], deferred)
+        self.assertIn('<a href="#decisions"><span class="sw" style="background:var(--t1)">', status)
+        self.assertNotIn('data-tier="1"', status)
+        self.assertNotIn("On 0", status)
 
     def test_a_clean_headline_needs_everything_read(self):
         report = review.build(snapshot("client_shaped"))
@@ -1402,11 +1582,48 @@ class RenderTest(unittest.TestCase):
     def test_every_action_and_tab_is_on_the_page(self):
         report = review.build(snapshot("admin"))
         page = render.page(report)
-        for tab in ("start", "todo", "workloads", "findings", "blind", "decisions"):
+        tabs = re.findall(r'role="tab" id="tab-([a-z]+)"', page)
+        self.assertEqual(["start", "monitoring", "workloads", "cost", "findings", "decisions"], tabs)  # no scan, no Security tab
+        for tab in tabs:
             self.assertIn(f'id="{tab}" role="tabpanel"', page)
+        # pages without a tab still exist, keep their parent tab selected, and are named for the agent
+        for panel, parent, name in (("todo", "findings", "To do"), ("blind", "start", "Can't see"), ("security", "start", "Security")):
+            self.assertIn(f'id="{panel}" data-tab="{parent}" data-name="{name}" aria-labelledby="{panel}-h"', page)
+        todo = page.split('id="todo"', 1)[1]
         for rule in {f["rule"] for f in report["findings"]}:
-            self.assertIn(f'id="a-{render.anchor(rule)}"', page)
+            self.assertIn(f'id="a-{render.anchor(rule)}"', todo)
+        kinds = len(render.actions([f for f in report["findings"] if not f.get("baselined")]))
+        self.assertIn(f'<a href="#todo">By kind of problem ({kinds})</a>', page.split('id="findings"', 1)[1])
+        self.assertIn('<a href="#blind">', page.split('id="start"', 1)[1].split('id="monitoring"', 1)[0])
+        for panel in ("blind", "security"):
+            self.assertIn('<a href="#start">Back to Start here</a>', page.split(f'id="{panel}"', 1)[1].split("</section>", 1)[0])
+        # copy feedback has its own class: the baseline handler writes to it, and must not overwrite the headline
+        self.assertEqual(2, page.count('<span class="copy-status small"></span>'))
+        self.assertNotIn('class="status small"', page)
         self.assertEqual(len(report["findings"]), page.count('<details class="row fold"'))
+
+    def test_alarm_tasks_say_how_to_prevent_the_next_one(self):
+        wa = review.WELL_ARCHITECTED
+        self.assertLessEqual(set(wa["rules"]), set(review.RULES))
+        self.assertLessEqual(set(wa["rules"].values()), set(wa["practices"]))
+        report = review.build(snapshot("admin"))
+        page = render.page(report)
+
+        def task(rule):
+            return page.split(f'id="a-{render.anchor(rule)}"', 1)[1].split("</details>", 1)[0]
+        rules = {f["rule"] for f in report["findings"]}
+        for rule in rules & set(wa["rules"]):
+            with self.subTest(rule=rule):
+                self.assertIn("Prevent it next time", task(rule))
+                self.assertIn('rel06-bp03.html" rel="noreferrer">REL06-BP03</a>', task(rule))
+                harness = review.RULES[rule][3]
+                self.assertEqual(bool(harness), f"<code>{harness}</code> fails a change" in task(rule))
+        self.assertIn("SQS_NOT_OBSERVED", rules)
+        self.assertIn("<code>HARNESS_AWS_10</code>", task("SQS_NOT_OBSERVED"))
+        for rule in rules - set(wa["rules"]):  # partial fits such as DLQ_NOT_OBSERVED get no line
+            self.assertNotIn("Prevent it next time", task(rule), rule)
+        self.assertEqual({"id": "REL06-BP03", **wa["practices"]["REL06-BP03"]},
+                         next(f for f in report["findings"] if f["rule"] == "SQS_NOT_OBSERVED")["practice"])
 
     def test_every_link_in_the_page_has_a_target(self):
         page = render.page(review.build(snapshot("admin")))
@@ -1429,9 +1646,12 @@ class RenderTest(unittest.TestCase):
         self.assertIn("<h1>AWS account review</h1>", header)
         self.assertIn("as role sandbox ·", header)
         self.assertNotIn(report["caller"], page)  # the page says it is private; it must not print who read it
-        self.assertIn(f'<caption>{head}</caption>', header)
+        self.assertIn(f'</span>{head}</button>', header)  # the status line leads with the verdict's own words
+        self.assertNotIn("<table", header)  # the harm table sits atop All findings, where its rows filter the list
+        findings = page.split('id="findings"', 1)[1]
+        self.assertIn(f'<caption>{head}</caption>', findings)
         self.assertIn(f'data-tier="5"><span class="sw" style="background:var(--t5)"></span>Idle</button></th>'
-                      f'<td class="num">{idle}</td>', header)
+                      f'<td class="num">{idle}</td>', findings)
         self.assertIn(f'<div class="ratio">{idle} of', page)
         self.assertIn(f"{idle} idle or empty:", page)
         self.assertIn(f'<div id="rows" data-page="{render.PAGE["findings"]}">', page)  # 26 findings: more than a page
@@ -1539,6 +1759,39 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(("5XXError", {"Name": "ApiName", "Value": "arv-rest"}), read["AWS/ApiGateway|5XXError|Sum|arv-rest"])
         self.assertEqual(("5xx", {"Name": "ApiId", "Value": "h1"}), read["AWS/ApiGateway|5XXError|Sum|arv-http"])
 
+    def test_hourly_billed_resources_are_read_with_the_dimensions_their_metrics_need(self):
+        c = self.collector(None)
+        record = lambda operation, key, items, **params: {"service": "x", "operation": operation, "params": params,
+                                                          "status": "ok", "pages": [{key: items}]}
+        c.calls = [record("get_rest_apis", "items", [{"id": "r1", "name": "shop"}]),
+                   record("get_stages", "item", [{"stageName": "prod", "cacheClusterEnabled": True},
+                                                 {"stageName": "dev"}], restApiId="r1"),
+                   record("describe_nat_gateways", "NatGateways", [{"NatGatewayId": "nat-1", "State": "available"},
+                                                                    {"NatGatewayId": "nat-2", "State": "deleted"}]),
+                   record("describe_vpc_endpoints", "VpcEndpoints", [
+                       {"VpcEndpointId": "vpce-1", "VpcEndpointType": "Interface", "State": "Available", "VpcId": "vpc-1",
+                        "ServiceName": "com.amazonaws.us-west-2.ssm"},
+                       {"VpcEndpointId": "vpce-2", "VpcEndpointType": "Gateway", "State": "Available"}])]
+        for call in c.calls:
+            call["service"] = {"get_rest_apis": "apigateway", "get_stages": "apigateway"}.get(call["operation"], "ec2")
+        wanted = {w[3]: w[4] for w in c.waste_metrics()}
+        self.assertEqual({"shop/prod", "nat-1", "vpce-1"}, set(wanted))
+        self.assertEqual([{"Name": "ApiName", "Value": "shop"}, {"Name": "Stage", "Value": "prod"}], wanted["shop/prod"])
+        self.assertEqual(["Endpoint Type", "Service Name", "VPC Endpoint Id", "VPC Id"], [d["Name"] for d in wanted["vpce-1"]])
+        self.assertEqual("Interface", wanted["vpce-1"][0]["Value"])
+
+    def test_a_multi_region_trail_is_asked_in_its_home_region(self):
+        asked = []
+
+        class Session:
+            def client(self, service, region_name, config):
+                asked.append((service, region_name))
+                return FakeClient(response={"IsLogging": True})
+        c = collect.Collector(session=Session(), region="us-west-2", now=None)
+        record = c.call("cloudtrail", "get_trail_status", home="us-east-1", Name="arn:aws:cloudtrail:us-east-1:1:trail/org")
+        self.assertEqual([("cloudtrail", "us-east-1")], asked)
+        self.assertEqual({"Name": "arn:aws:cloudtrail:us-east-1:1:trail/org"}, record["params"])  # home is not a parameter
+
     def test_legacy_eu_buckets_are_in_eu_west_1(self):
         self.assertEqual(["us-east-1", "eu-west-1", "ap-south-1"],
                          [collect.bucket_region(c) for c in (None, "EU", "ap-south-1")])
@@ -1589,6 +1842,27 @@ class CollectTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(0, collect.list_regions(session))
         self.assertIn("s3: buckets not listed (AccessDenied)", out.getvalue())
+
+    def test_a_region_holding_only_a_nat_gateway_is_listed(self):
+        class Client:
+            def __init__(self, region):
+                self.region = region
+
+            def __getattr__(self, operation):
+                if operation == "describe_regions":
+                    return lambda **params: {"Regions": [{"RegionName": "us-east-1"}, {"RegionName": "ap-south-1"}]}
+                if operation == "describe_nat_gateways" and self.region == "ap-south-1":
+                    return lambda **params: {"NatGateways": [{"NatGatewayId": "nat-forgotten"}]}
+                return lambda **params: {}
+
+        session = SimpleNamespace(client=lambda service, region_name=None: Client(region_name), get_available_regions=lambda s: [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            collect.list_regions(session)
+        header, *rows = out.getvalue().splitlines()
+        self.assertIn("nat", header.split())
+        self.assertEqual(["ap-south-1"], [r.split()[0] for r in rows if not r.startswith("Regions not listed")])
+        self.assertEqual("1", rows[0].split()[header.split().index("nat")])
 
     def test_response_metadata_is_dropped(self):
         record = self.collector(FakeClient(response={"Policy": "{}"})).call("lambda", "get_policy", FunctionName="f")
