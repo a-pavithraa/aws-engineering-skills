@@ -1970,7 +1970,7 @@ def monitoring(review, state, findings):
         by.setdefault((f["rule"], f["arn"]), f)
     dlq_of = {e[0]: e[1] for e in review.edges if e[2] == "dead-letter"}
     is_dlq = set(dlq_of.values())
-    failed = {f["arn"] for f in findings if f["rule"] in FAILURE_RULES and not f.get("baselined")}
+    failed = {f["arn"] for f in findings if f["rule"] in FAILURE_RULES}
     rows = []
     for kind, columns in MONITORING.items():
         for res in review.by_type(kind):
@@ -2129,6 +2129,12 @@ def load_notes(notes, findings, workloads, edges=()):
     return sorted(clean, key=lambda n: n["workload"])
 
 
+def decision_of(entry):
+    """A baseline entry as the report shows it. A reason without a known type is an accepted risk, as it always was."""
+    kind, note = re.fullmatch(r"\s*(?:(fix by|accept until|delete by)\b)?[\s:]*(.*)", entry["reason"], re.DOTALL).groups()
+    return {"type": kind or "accept until", "owner": entry["owner"], "until": entry["expires"], "note": " ".join(note.split())}
+
+
 def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
     snapshot = Snapshot(data)
     review = Review(snapshot)
@@ -2213,8 +2219,13 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
     for result in applied:
         for item in result.findings:
             kept[item["_key"]] = item["fix"]
+    decided = {(e["id"], e["resource"]): decision_of(e) for e in entries}
     for index, finding in enumerate(checked):
-        finding["baselined"] = index not in kept
+        decision = decided.get((finding["rule"], finding["arn"]))
+        if decision:
+            finding["decision"] = decision
+        # Only an accepted risk leaves the list: a promise to fix or delete is not a fix.
+        finding["baselined"] = index not in kept and decision["type"] == "accept until"
         if index in kept and kept[index] != finding["fix"]:
             finding["expired"] = kept[index]
     owners = {}
@@ -2311,7 +2322,8 @@ def main(argv=None):
         by_tier[finding["tier"]] = by_tier.get(finding["tier"], 0) + 1
     expired = sum(1 for f in report["findings"] if f.get("expired"))
     print(f"{report['root']}: {len(open_findings)} open finding(s) by tier {dict(sorted(by_tier.items()))}, "
-          f"{len(report['findings']) - len(open_findings)} baselined from {len(entries)} decision(s) loaded "
+          f"{len(report['findings']) - len(open_findings)} accepted and {sum(map(render.planned, open_findings))} planned "
+          f"from {len(entries)} decision(s) loaded "
           f"({expired} expired, {len(report['retired'])} finding(s) gone, {len(report['unverified_decisions'])} not checkable), "
           f"{len(report['coverage'])} API(s) not readable -> {args.html}")
     return 0
