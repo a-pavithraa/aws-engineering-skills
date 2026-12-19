@@ -1,10 +1,11 @@
 """One self-contained HTML page from review.build(): no network, no external files, same input gives same bytes.
 
-Tabs: Start here (verdict, first actions, hygiene, what was not read), To do (one task per rule: check, then change),
-Workloads (ranked, each with why its resources belong together, a flow drawing and the first thing to check), Cost
-(spend, savings, log storage), Security (Prowler's failed checks, when given), All findings (filters and decisions),
-Can't see (denied calls), Decisions. Long lists are paged in the browser. Without JavaScript every tab and every item
-shows, one after another.
+Tabs: Start here (status, one priority list, what was not read, workloads at risk, hygiene), Monitoring, Workloads
+(ranked, each with why its resources belong together, a flow drawing and the first thing to check), Cost (spend,
+savings, log storage), Security (Prowler's failed checks, only when given), All findings (the harm table, filters and
+decisions), Decisions. Pages without a tab, opened by links: To do (All findings by kind of problem: check, change,
+prevent), Can't see (denied calls), and Security when no scan was imported. Long lists are paged in the browser.
+Without JavaScript every page and every item shows, one after another.
 """
 
 import hashlib
@@ -111,9 +112,10 @@ h1{font:600 clamp(24px,2.6vw,30px)/1.15 var(--head);letter-spacing:-.005em;margi
 .status{margin:6px 0 0;display:flex;flex-wrap:wrap;gap:4px 22px;align-items:center;font:400 15px/1.45 var(--body)}
 .status button[data-tier]{border:0;background:none;padding:0;font:inherit;color:var(--ink);cursor:pointer;display:inline-flex;gap:8px;
 align-items:baseline;text-align:left}.status button[data-tier] .sw{flex:none;align-self:center}
+.status a{color:var(--ink);display:inline-flex;gap:8px;align-items:baseline}.status a .sw{flex:none;align-self:center}
 .status button[data-tier]:hover{text-decoration:underline}.status button[data-tier="1"]{font-weight:600}.status-detail{margin:4px 0 0}
 .brief p.uncited{max-width:none;margin:4px 0 10px;padding:8px 14px;border-left:3px solid var(--t1);background:var(--sheet)}
-#findings .triage{margin-bottom:14px}.lower{margin:14px 0 4px;color:var(--muted)}.lower b{color:var(--ink)}
+#findings .triage{margin-bottom:14px}.views{margin:4px 0 12px}.views b{font-weight:600}.lower{margin:14px 0 4px;color:var(--muted)}.lower b{color:var(--ink)}
 .triage{display:block;width:100%;height:22px;border-radius:3px;overflow:hidden}
 .sw{width:11px;height:11px;border-radius:2px;display:inline-block;flex:none}
 nav.tabs{display:flex;gap:0 4px;overflow-x:auto;scrollbar-width:thin}
@@ -158,7 +160,7 @@ background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .brief details.concl>summary{display:grid;grid-template-columns:10px 10px minmax(0,1fr) auto;gap:2px 10px;align-items:baseline;padding:12px 0}
 .brief details.concl>summary .dot{align-self:center;margin:0}.brief details.concl>summary h3{margin:0;grid-column:3}
 .brief details.concl>summary>.small{grid-column:4;grid-row:1;color:var(--muted)}
-.brief .preview{grid-column:3;font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brief .preview{grid-column:3;font-size:13px;color:var(--muted);overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 .brief details.concl[open] .preview{display:none}
 dl.kv{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 14px;margin:2px 0 0}
 dl.kv dt{font:600 11.5px/1.9 var(--head);letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}dl.kv dd{margin:0;max-width:62em}
@@ -191,7 +193,7 @@ details.task[open]>summary,details.wl[open]>summary{border-bottom:1px solid var(
 .aside{display:grid;gap:2px;justify-items:start}
 .body{padding:6px 18px 18px}.body>p{max-width:62em}
 .steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 20px;margin:14px 0}
-.step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
+.step.prevent{grid-column:1/-1}.step{background:var(--wash);border:1px solid var(--line);padding:12px 14px}.step p{margin:0 0 8px}
 details.change>summary{cursor:pointer;color:var(--act);margin:2px 0}
 .cmdline{margin:3px 0;display:flex;gap:6px;align-items:center}.cmdline{align-items:flex-start}.cmdline code{flex:1;min-width:0;white-space:nowrap;overflow-x:auto;padding-bottom:3px}.cmdline code span{display:inline}.cmdline .btn{flex:none}.cmdline .small{display:inline-block;min-width:4.2em;margin-right:4px}
 .warn{font-size:13px;color:#7a4a00;background:#fff6e6;border:1px solid #f0d19a;padding:6px 10px;margin:10px 0}
@@ -286,8 +288,10 @@ JS = """
 document.documentElement.classList.add('js');
 const root = document.body.dataset.root;
 const tabs = [...document.querySelectorAll('nav.tabs button')];
+const viewName = s => s.dataset.name || document.getElementById('tab-' + s.id)?.firstChild.textContent || 'Report';
 function activate(id){
-  tabs.forEach(t => { const on = t.dataset.panel === id; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; });
+  const owner = document.getElementById(id)?.dataset.tab || id;  // To do, Can't see: their tab stays focusable
+  tabs.forEach(t => { const on = t.dataset.panel === owner; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; });
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('on', p.id === id));
 }
 
@@ -359,7 +363,11 @@ document.querySelectorAll('.expand-all').forEach(b => {
   all.forEach(d => d.addEventListener('toggle', label));
 });
 // conclusions start folded; a printed report must still carry their evidence
-addEventListener('beforeprint', () => document.querySelectorAll('details.concl').forEach(d => { d.open = true; }));
+let folded = [];
+addEventListener('beforeprint', () => {
+  folded = [...document.querySelectorAll('details.concl:not([open])')]; folded.forEach(d => { d.open = true; });
+});
+addEventListener('afterprint', () => { folded.forEach(d => { d.open = false; }); folded = []; });
 
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
@@ -385,6 +393,8 @@ function filter(){
 filters.forEach(el => el.addEventListener('input', filter));
 function showAll(){ filters.forEach(f => f.value = ''); filter(); }
 document.getElementById('show-all').addEventListener('click', showAll);
+// "Each finding (N)" promises the whole list, so coming back from To do drops a filter set earlier
+document.querySelectorAll('.views a[href="#findings"]').forEach(a => a.addEventListener('click', showAll));
 document.querySelectorAll('button[data-tier]').forEach(b => b.addEventListener('click', () => {
   filters.forEach(f => f.value = ''); tierFilter.value = b.dataset.tier; filter(); reveal('findings');
 }));
@@ -463,7 +473,7 @@ function decisions(done){
   entries.sort((a, b) => (a.id + a.resource).localeCompare(b.id + b.resource));
   return [entries, missing.length ? '. ' + missing.length + ' skipped because owner or date is empty' : ''];
 }
-function status(text){ document.querySelectorAll('.status').forEach(s => s.textContent = text); }
+function status(text){ document.querySelectorAll('.copy-status').forEach(s => s.textContent = text); }
 // The copy is the whole baseline: decisions it was loaded with, then the drafts, which replace a loaded decision on
 // the same finding. A scoped page holds only its own, so it copies the drafts for merging instead.
 function merged(loaded, drafts, scoped){
@@ -570,8 +580,8 @@ if (agent) {
     annotate('Annotate', hit.quote, hit.at, '', hit.range.getBoundingClientRect());
   });
   function annotate(verb, quote, at, finding, box){
-    const section = at.closest('.panel'), row = at.closest('details.row'), tab = section && $('tab-' + section.id);
-    pending = {row, annotation: {quote, where: tab ? tab.firstChild.textContent : at.closest('header') ? 'Report headline' : 'Report',
+    const section = at.closest('.panel'), row = at.closest('details.row'), tab = section && viewName(section);
+    pending = {row, annotation: {quote, where: tab ? tab : at.closest('header') ? 'Report headline' : 'Report',
                finding: finding || (row ? row.dataset.id + ' ' + row.dataset.resource : at.closest('[data-finding]')?.dataset.finding || '')}};
     $('ask-what').textContent = verb + ': “' + (quote.length > 90 ? quote.slice(0, 90) + '…' : quote) + '”';
     note.placeholder = 'Your question (leave empty to ask why the report says this)';
@@ -587,7 +597,7 @@ if (agent) {
     const row = button.closest('details.row'), section = button.closest('.panel');
     const finding = row ? row.dataset.id + ' ' + row.dataset.resource : (button.closest('[data-finding]')?.dataset.finding || '');
     runCheck(button, button.parentElement.querySelector('code').textContent,
-             section ? $('tab-' + section.id).firstChild.textContent : 'Report', finding);
+             section ? viewName(section) : 'Report', finding);
   }));
   // Ask why: on the conclusions and tasks, where a reader wants the reasoning; the quote is the claim beside it.
   document.querySelectorAll('.ask-why').forEach(button => button.addEventListener('click', () =>
@@ -638,7 +648,7 @@ if (agent) {
   toggle.addEventListener('click', () => open(true));
 
   // Commands the agent quotes in backticks: Copy, and Run only when it reads and nothing chains another command.
-  const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$]/.test(cmd);
+  const readOnly = cmd => /^aws [\\w-]+ (describe|get|list|filter|lookup|search)-[\\w-]+( |$)/.test(cmd) && !/[;&|<>`$\\r\\n]/.test(cmd);
   function codeBox(cmd, block){
     const box = el('span', block || cmd.startsWith('aws ') ? 'cmd-block' : ''), copy = el('button', 'btn', 'Copy');
     box.append(el('code', '', cmd));
@@ -1121,10 +1131,12 @@ def status_line(open_, report):
     items = [(t, words) for t in (1, 2, 3) for n, words in [tier_phrase(report, t)] if n]
     if not items:
         return f'<p class="status"><b>{esc(head)}</b></p>'
-    resources = len({f["arn"] for f in open_ if f["tier"] == 1})
-    quote = text(f"{head}. On {plural(resources, 'resource')}. {last}")
+    quote = text(f"{head}. {last}")
+    still_open = {f["tier"] for f in open_}
     parts = "".join(
-        f'<button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</button>'
+        (f'<button type="button" data-tier="{t}"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</button>'
+         if t in still_open else
+         f'<a href="#decisions"><span class="sw" style="background:var(--t{t})"></span>{esc(words)}</a>')
         + (ask_why(quote) if t == 1 else "") for t, words in items)
     detail = " ".join(x for x in (last, earlier) if x)
     return f'<p class="status">{parts}</p>' + (f'<p class="small status-detail">{detail}</p>' if detail else "")
@@ -1169,7 +1181,7 @@ def not_read(report):
     blind_text = (f"{plural(denied, 'kind of call', 'kinds of call')} denied; each hides something." if denied else
                   "Every call this review makes was allowed.")
     return [("Security", security_text, "security", "See them" if security["status"] == "ok" else "How to add it"),
-            ("Spend", spend_text, "cost", "Cost"), ("Access", blind_text, "blind", "What is hidden" if denied else "")]
+            ("Spend", spend_text, "cost", "Cost"), ("Access", blind_text, "blind", "What is hidden" if denied else "Details")]
 
 
 def not_read_html(report):
@@ -1329,6 +1341,17 @@ def tier_counts(items):
     return "; ".join(f"{n} {TIERS[t][0].lower()}" for t, n in counts.items() if n)
 
 
+def prevent(f):
+    """Pilot: the Terraform check that stops a new one, and the practice behind it, on rules that fit one closely."""
+    p = f.get("practice")
+    if not p:
+        return ""
+    harness = (f'<p>In Terraform, the aws-iac-team-harness check <code>{esc(f["harness"])}</code> fails a change that adds '
+               f'one with no alarm on it.</p>' if f["harness"] else "")
+    return (f'<div class="step prevent"><h4>Prevent it next time</h4>{harness}<p>Well-Architected, {esc(p["pillar"])}: '
+            f'{esc(p["title"])} (<a href="{esc(p["url"])}" rel="noreferrer">{esc(p["id"])}</a>).</p></div>')
+
+
 def action_section(rule, items, open_=False):
     rank = {t: i for i, t in enumerate(ORDER)}
     worst = min((f["tier"] for f in items), key=rank.get)
@@ -1367,16 +1390,23 @@ def action_section(rule, items, open_=False):
 <div class="body"><p>{esc(first['title'])}. {esc(first['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>
 <div class="steps"><div class="step"><h4>Check (read-only)</h4><p>Confirm it on {esc(first['name'])} before changing anything.</p>
 {command("", first["repro"], True)}</div>
-<div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div></div>
+<div class="step"><h4>Change (the owner runs it)</h4><p>{esc(first['fix'])}</p>{caution}{script}</div>{prevent(first)}</div>
 <table class="fixed"><thead><tr><th style="width:28%">Resource</th><th style="width:11%">Workload</th><th style="width:11%">Likely owner</th><th style="width:50%">Commands</th></tr></thead>
 <tbody{paged(PAGE['resources'], len(items))}>{"".join(row(f) for f in items)}</tbody></table></div></details>"""
 
 
-def todo_panel(todo, report):
+def views(kinds, findings, on):
+    """All findings and To do are two views of one list: each links to the other."""
+    each, by = f"Each finding ({findings})", f"By kind of problem ({kinds})"
+    return ('<p class="views">' + (f'<b>{each}</b> · <a href="#todo">{by}</a>' if on == "findings" else
+                                    f'<a href="#findings">{each}</a> · <b>{by}</b>') + '</p>')
+
+
+def todo_panel(todo, report, count):
     body = "".join(action_section(rule, items, open_=i == 0) for i, (rule, items) in enumerate(todo)) or \
         '<p class="none">Nothing to do: every finding is fixed or decided.</p>'
-    return f"""<section class="panel" id="todo" role="tabpanel" aria-labelledby="tab-todo">
-<h2>To do</h2><p class="lead">One task per kind of problem, worst first. An alarm counts only when its action reaches someone: a confirmed subscriber or an on-call tool. Each starts with a read-only check, then the
+    return f"""<section class="panel" id="todo" data-tab="findings" data-name="To do" aria-labelledby="todo-h">
+{views(len(todo), count, "todo")}<h2 id="todo-h">To do</h2><p class="lead">One task per kind of problem, worst first. An alarm counts only when its action reaches someone: a confirmed subscriber or an on-call tool. Each starts with a read-only check, then the
 change the owner makes, then the resources it covers. Decide each one in <a href="#findings">All findings</a>, so the
 next review shows only what is new.</p>{body}</section>"""
 
@@ -1673,8 +1703,11 @@ def security_panel(security):
                 + (f'<table><thead><tr><th>Check</th><th>Resource</th><th>Severity</th><th>Fix</th></tr></thead>'
                    f'<tbody{paged(PAGE["findings"], len(security["findings"]))}>{rows}</tbody></table>'
                    if rows else '<p class="none">No failed check in this region.</p>'))
-    return f"""<section class="panel" id="security" role="tabpanel" aria-labelledby="tab-security">
-<h2>Security</h2>{body}</section>"""
+    # without a scan there is no tab: the partial-view line says so and links here
+    head = ('role="tabpanel" aria-labelledby="tab-security"' if security["status"] == "ok" else
+            'data-tab="start" data-name="Security" aria-labelledby="security-h"')
+    return f"""<section class="panel" id="security" {head}>
+{'' if security["status"] == "ok" else '<p class="views"><a href="#start">Back to Start here</a></p>'}<h2 id="security-h">Security</h2>{body}</section>"""
 
 
 # The question an investigation of each failure starts from; the rest of the request is the finding's own evidence.
@@ -1778,7 +1811,7 @@ def finding_row(f, today, report=None):
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
 
 
-def findings_panel(open_, today, report, harm=""):
+def findings_panel(open_, today, report, harm="", tasks=0):
     types = sorted({f["type"] for f in open_})
     tier_options = "".join(f'<option value="{t}">{esc(TIERS[t][0])}</option>' for t in ORDER)
     type_options = "".join(f'<option value="{esc(t)}">{esc(TYPE_NAMES.get(t, t))}</option>' for t in types)
@@ -1797,14 +1830,15 @@ def findings_panel(open_, today, report, harm=""):
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
-draft in this page until you copy the baseline and save it as baseline.json next to the snapshot.</p>
-{harm}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
+draft in this page until you copy the baseline and save it as baseline.json next to the snapshot. Filter the list to
+decide in bulk.</p>
+{harm}{views(tasks, len(open_), 'findings')}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
 <select id="tier" aria-label="Filter by harm"><option value="">Any harm</option>{tier_options}</select>
 <select id="type" aria-label="Filter by type"><option value="">Any type</option>{type_options}</select>
 <select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
 <select id="owner" aria-label="Filter by owner"><option value="">Any owner</option>{options(owners)}</select>
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
-<button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="status small"></span></div>
+<button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="copy-status small"></span></div>
 <div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
 <input id="bulk-owner" placeholder="owner" aria-label="Owner for the findings shown">
 <button class="btn" type="button" id="bulk-set-owner">Set owner where empty</button>
@@ -1844,8 +1878,9 @@ def blind_panel(report):
                    f"<td>{esc(r['status'])} {esc(r['code'])}, {plural(r['count'], 'call')}</td></tr>" for r in report["coverage"]) or \
         '<tr><td colspan="3" class="none">Every call this review makes was allowed.</td></tr>'
     managed = "".join(f"<li>{esc(name)}</li>" for name in report["aws_managed"]) or '<li class="none">None.</li>'
-    return f"""<section class="panel" id="blind" role="tabpanel" aria-labelledby="tab-blind">
-<h2>What this review can't see</h2><p class="lead">Each denied call hides something. Nothing here counts as a pass where
+    return f"""<section class="panel" id="blind" data-tab="start" data-name="Can't see" aria-labelledby="blind-h">
+<p class="views"><a href="#start">Back to Start here</a></p>
+<h2 id="blind-h">What this review can't see</h2><p class="lead">Each denied call hides something. Nothing here counts as a pass where
 its call was denied; ask the account owner, or for read access to that API.</p>
 <table><thead><tr><th>What it hides</th><th>Access to ask for</th><th>Result</th></tr></thead><tbody>{rows}</tbody></table>
 {access_request(report)}
@@ -1875,7 +1910,7 @@ this report was loaded with and your new ones, so save it over the old baseline.
 scoped to a tag, workload or stack copies only the new ones: add them to the file's findings.</li>
 <li>Run the review again with <code>--baseline baseline.json</code>. Those findings leave All findings and are listed
 below as loaded from the baseline.</li></ol>
-<p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="status small"></span></p>
+<p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="copy-status small"></span></p>
 <h3 style="margin-top:22px">Loaded from the baseline ({len(baselined)})</h3><ul>{baselined_html}</ul>
 <h3>Decisions that matched nothing ({len(report['retired'])})</h3><p class="small">This caller could read the
 resource's service, and the finding is gone: the resource is fixed or deleted. Remove these from baseline.json.</p>
@@ -1919,11 +1954,11 @@ def page(report):
     live = report.get("monitoring", [])
     gaps = sum(1 for r in live if any(c[1] == "gap" for c in r["cells"]))
     idle = sum(f.get("monthly") or 0 for f in open_)
-    tabs = [("start", "Start here", ""), ("todo", "To do", len(todo)),
+    tabs = [("start", "Start here", ""),
             ("monitoring", "Monitoring", f"{gaps} / {len(live)}" if live else 0), ("workloads", "Workloads",
              sum(1 for g in report["workloads"] if g["name"] != ALONE)), ("cost", "Cost", f"~${idle:,.0f}/mo" if idle else ""),
-            ("security", "Security", len(security["findings"]) if security["status"] == "ok" else "not imported"),
-            ("findings", "All findings", len(open_)), ("blind", "Can't see", len(report["coverage"])), ("decisions", "Decisions", "")]
+            *([("security", "Security", len(security["findings"]))] if security["status"] == "ok" else []),
+            ("findings", "All findings", len(open_)), ("decisions", "Decisions", "")]
     nav = "".join(f'<button type="button" role="tab" id="tab-{key}" data-panel="{key}" aria-controls="{key}">{esc(label)}'
                   f'{f"<span class=c>{esc(count)}</span>" if count != "" else ""}</button>' for key, label, count in tabs)
     tools = ", ".join(f"{esc(k)} {esc(v)}" for k, v in sorted(report["tools"].items()))
@@ -1940,12 +1975,12 @@ Contains account details: keep this file private.</p>{scope_line(report)}
 <div class="tabbar"><div class="wrap"><nav class="tabs" role="tablist" aria-label="Report sections">{nav}</nav></div></div>
 <main class="wrap"><textarea id="out" aria-label="Copied text"></textarea>
 {overview(open_, report, todo, report['workloads'])}
-{todo_panel(todo, report)}
 {monitoring_panel(report.get("monitoring", []))}
 {workloads_panel(report['workloads'], report['rules'])}
 {cost_panel(report['cost'], report)}
 {security_panel(security)}
-{findings_panel(open_, today, report, summary_table(open_, report, counts) + triage_bar(counts))}
+{findings_panel(open_, today, report, summary_table(open_, report, counts) + triage_bar(counts), len(todo))}
+{todo_panel(todo, report, len(open_))}
 {blind_panel(report)}
 {decisions_panel(findings, report)}
 <p class="small">Traffic window {report['window_days']} days. Runtime dates read {esc(report['runtimes_read'])}. {tools}.</p>

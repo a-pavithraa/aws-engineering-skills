@@ -41,6 +41,8 @@ except ImportError:
 import render  # noqa: E402
 
 RUNTIMES = json.loads((HERE.parent / "references" / "lambda-runtimes.json").read_text(encoding="utf-8"))
+# Only close fits: a rule whose check matches the practice, not one in the same area (see the research note it names)
+WELL_ARCHITECTED = json.loads((HERE.parent / "references" / "well-architected.json").read_text(encoding="utf-8"))
 RECENT_DAYS = 30
 ERROR_RATE = 0.10          # Trusted Advisor "high error rates": more than 10 % on a day
 TIMEOUT_PRESSURE = 0.80    # maximum duration at 80 % of the timeout
@@ -2158,7 +2160,9 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
         title, why, control, harness, fix = RULES[finding["rule"]]
         if finding["rule"] == "IDLE":
             title = IDLE_TITLES.get(finding["type"], title)
-        finding.update({"title": title, "why": why, "control": control, "harness": harness, "fix": fix})
+        practice = WELL_ARCHITECTED["rules"].get(finding["rule"])
+        finding.update({"title": title, "why": why, "control": control, "harness": harness, "fix": fix,
+                        "practice": practice and {"id": practice, **WELL_ARCHITECTED["practices"][practice]}})
         if finding["rule"] in WASTE or finding["monthly"]:
             created = res.get("created")
             finding["since"] = finding.get("since") or (f"created {created:%Y-%m-%d}" if created else "")

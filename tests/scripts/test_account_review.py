@@ -1075,10 +1075,10 @@ class BriefTest(unittest.TestCase):
         plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
         report = review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=self.brief(plain))
         page = render.page(report)
-        start = page.split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        start = page.split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
         self.assertLess(start.index("What the agent concluded"), start.index("Workloads at risk"))
         self.assertNotIn("Do these first", start)  # one priority list: the agent's replaces the report's
-        self.assertIn("Do these first", render.page(plain).split('id="start"', 1)[1].split('id="todo"', 1)[0])
+        self.assertIn("Do these first", render.page(plain).split('id="start"', 1)[1].split('id="monitoring"', 1)[0])
         self.assertIn("Nothing alerts when arv-desk-jobs backs up", page)
         self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", page)
         self.assertIn("What the agent concluded", render.summary(report))
@@ -1121,7 +1121,7 @@ class BriefTest(unittest.TestCase):
         plain = review.build(snapshot("admin"), scope="tag:Project=arv-desk")
         asked = {"decisions": [], "question": self.brief(plain)["question"]}
         start = render.page(review.build(snapshot("admin"), scope="tag:Project=arv-desk", brief=asked))
-        start = start.split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        start = start.split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
         self.assertIn("Do these first", start)
         self.assertNotIn("What the agent concluded", start)
         self.assertIn("Who gets the call if arv-desk stops at 2 a.m.?", start)
@@ -1129,7 +1129,7 @@ class BriefTest(unittest.TestCase):
     def test_what_is_not_urgent_is_one_line_under_the_priorities(self):
         report = review.build(snapshot("client_shaped"))
         open_ = [f for f in report["findings"] if not f.get("baselined")]
-        start = render.page(report).split('id="start"', 1)[1].split('id="todo"', 1)[0]
+        start = render.page(report).split('id="start"', 1)[1].split('id="monitoring"', 1)[0]
         line = html.unescape(re.sub(r"<[^>]+>", "", start.split('<p class="lower">', 1)[1].split("</p>", 1)[0]))
         for tier in (4, 5, 0):
             self.assertIn(f'{sum(1 for f in open_ if f["tier"] == tier)} {render.TIERS[tier][0].lower()}', line)
@@ -1304,6 +1304,14 @@ class SecurityTest(unittest.TestCase):
                 "resources": [{"uid": "arn:aws:lambda:us-west-2:111122223333:function:arv-worker", "name": "arv-worker",
                                "region": region}]}
 
+    def test_the_security_tab_appears_only_with_a_scan(self):
+        page = render.page(review.build(snapshot("admin"), prowler=[self.prowler("awslambda_function_url_public")]))
+        self.assertIn('role="tab" id="tab-security"', page)
+        self.assertIn('id="security" role="tabpanel" aria-labelledby="tab-security"', page)
+        plain = render.page(review.build(snapshot("admin")))
+        self.assertNotIn('id="tab-security"', plain)
+        self.assertIn('No security scan imported (<a href="#security">how to add it</a>)', plain)
+
     def test_failed_checks_in_this_region_not_answered_here(self):
         prowler = [self.prowler("awslambda_function_url_public"), self.prowler("awslambda_function_no_dead_letter_queue"),
                    self.prowler("s3_bucket_public_access", status="PASS"), self.prowler("iam_root_mfa", region="us-east-1")]
@@ -1409,6 +1417,11 @@ class ReportAccuracyTest(unittest.TestCase):
         self.assertEqual(f"{count} failing, nobody alerted", self.head(plain))
         self.assertEqual(f"{count} failing, nobody alerted ({len({f['arn'] for f in failing})} deferred by a decision)",
                          self.head(deferred))
+        # with every failure deferred the headline names Decisions, where they are, not an empty filtered list
+        status = render.status_line([f for f in deferred["findings"] if not f.get("baselined")], deferred)
+        self.assertIn('<a href="#decisions"><span class="sw" style="background:var(--t1)">', status)
+        self.assertNotIn('data-tier="1"', status)
+        self.assertNotIn("On 0", status)
 
     def test_a_clean_headline_needs_everything_read(self):
         report = review.build(snapshot("client_shaped"))
@@ -1569,11 +1582,48 @@ class RenderTest(unittest.TestCase):
     def test_every_action_and_tab_is_on_the_page(self):
         report = review.build(snapshot("admin"))
         page = render.page(report)
-        for tab in ("start", "todo", "workloads", "findings", "blind", "decisions"):
+        tabs = re.findall(r'role="tab" id="tab-([a-z]+)"', page)
+        self.assertEqual(["start", "monitoring", "workloads", "cost", "findings", "decisions"], tabs)  # no scan, no Security tab
+        for tab in tabs:
             self.assertIn(f'id="{tab}" role="tabpanel"', page)
+        # pages without a tab still exist, keep their parent tab selected, and are named for the agent
+        for panel, parent, name in (("todo", "findings", "To do"), ("blind", "start", "Can't see"), ("security", "start", "Security")):
+            self.assertIn(f'id="{panel}" data-tab="{parent}" data-name="{name}" aria-labelledby="{panel}-h"', page)
+        todo = page.split('id="todo"', 1)[1]
         for rule in {f["rule"] for f in report["findings"]}:
-            self.assertIn(f'id="a-{render.anchor(rule)}"', page)
+            self.assertIn(f'id="a-{render.anchor(rule)}"', todo)
+        kinds = len(render.actions([f for f in report["findings"] if not f.get("baselined")]))
+        self.assertIn(f'<a href="#todo">By kind of problem ({kinds})</a>', page.split('id="findings"', 1)[1])
+        self.assertIn('<a href="#blind">', page.split('id="start"', 1)[1].split('id="monitoring"', 1)[0])
+        for panel in ("blind", "security"):
+            self.assertIn('<a href="#start">Back to Start here</a>', page.split(f'id="{panel}"', 1)[1].split("</section>", 1)[0])
+        # copy feedback has its own class: the baseline handler writes to it, and must not overwrite the headline
+        self.assertEqual(2, page.count('<span class="copy-status small"></span>'))
+        self.assertNotIn('class="status small"', page)
         self.assertEqual(len(report["findings"]), page.count('<details class="row fold"'))
+
+    def test_alarm_tasks_say_how_to_prevent_the_next_one(self):
+        wa = review.WELL_ARCHITECTED
+        self.assertLessEqual(set(wa["rules"]), set(review.RULES))
+        self.assertLessEqual(set(wa["rules"].values()), set(wa["practices"]))
+        report = review.build(snapshot("admin"))
+        page = render.page(report)
+
+        def task(rule):
+            return page.split(f'id="a-{render.anchor(rule)}"', 1)[1].split("</details>", 1)[0]
+        rules = {f["rule"] for f in report["findings"]}
+        for rule in rules & set(wa["rules"]):
+            with self.subTest(rule=rule):
+                self.assertIn("Prevent it next time", task(rule))
+                self.assertIn('rel06-bp03.html" rel="noreferrer">REL06-BP03</a>', task(rule))
+                harness = review.RULES[rule][3]
+                self.assertEqual(bool(harness), f"<code>{harness}</code> fails a change" in task(rule))
+        self.assertIn("SQS_NOT_OBSERVED", rules)
+        self.assertIn("<code>HARNESS_AWS_10</code>", task("SQS_NOT_OBSERVED"))
+        for rule in rules - set(wa["rules"]):  # partial fits such as DLQ_NOT_OBSERVED get no line
+            self.assertNotIn("Prevent it next time", task(rule), rule)
+        self.assertEqual({"id": "REL06-BP03", **wa["practices"]["REL06-BP03"]},
+                         next(f for f in report["findings"] if f["rule"] == "SQS_NOT_OBSERVED")["practice"])
 
     def test_every_link_in_the_page_has_a_target(self):
         page = render.page(review.build(snapshot("admin")))
