@@ -98,9 +98,9 @@ These seven views use the bundled synthetic sandbox with restricted permissions.
 
 ### Account overview
 
-Four resources show recent failures without a visible alert route. A banner says what this role could not read. Below it, the agent's three conclusions fold to one line each; the third, opened here, walks through an EventBridge rule that failed to deliver all 39 events.
+A status line under the title counts what is failing with nobody alerted; each count opens those findings. A banner says what this role could not read. Below it, the agent's three conclusions fold to one line each; the third, opened here, walks through an EventBridge rule that failed to deliver all 39 events.
 
-![Account summary with findings by severity and a read-only check for the failing EventBridge rule](docs/screenshots/account-review/01-start.png)
+![Status line with failure counts, a partial-view banner, and a read-only check for the failing EventBridge rule](docs/screenshots/account-review/01-start.png)
 
 ### Workload map
 
@@ -121,16 +121,16 @@ The demo estimates about $49 per month for potentially unused resources. Review 
 ![Estimated monthly costs for empty and idle load balancers, provisioned concurrency and unused Elastic IPs](docs/screenshots/account-review/06-cost.png)
 
 <details>
-<summary>Investigation checklist for Lambda errors</summary>
+<summary>To do: one task per kind of problem, and how to prevent the next one</summary>
 
-![Read-only diagnostic commands, suggested fixes and affected Lambda functions](docs/screenshots/account-review/04-todo.png)
+![Alarm task with a read-only check, the owner's change, and a Prevent step naming the Terraform harness check and Well-Architected practice](docs/screenshots/account-review/04-todo.png)
 
 </details>
 
 <details>
 <summary>Finding details and owner decisions</summary>
 
-![Expanded alarm finding with evidence and fields for an owner, decision and review date](docs/screenshots/account-review/05-findings.png)
+![Findings by harm above the list, a link to the To do view, and an expanded alarm finding with fields for an owner, decision and date](docs/screenshots/account-review/05-findings.png)
 
 </details>
 
