@@ -221,7 +221,7 @@ details.row{border-top:1px solid var(--line)}details.row[open]>summary{backgroun
 details.row .name{word-break:break-all}
 .row-body{display:grid;grid-template-columns:minmax(0,1fr) 230px;gap:12px 28px;padding:8px 12px 16px 42px}
 .row-body p{margin:0 0 8px}
-.state{font-size:12px;color:var(--muted)}.state.draft,.state.expired{color:#7a4a00}.state.copied{color:var(--act);font-weight:600}
+.state{font-size:12px;color:var(--muted)}.state.draft,.state.expired{color:#7a4a00}.state.planned{color:var(--ink)}.state.copied{color:var(--act);font-weight:600}
 .why{color:var(--muted);font-size:13px}.decide{display:grid;gap:5px;align-content:start}
 .pager{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin:10px 0 0}
 .spark{display:block}
@@ -372,13 +372,15 @@ addEventListener('afterprint', () => { folded.forEach(d => { d.open = false; });
 const rows = document.getElementById('rows'), search = document.getElementById('q');
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
 const ruleFilter = document.getElementById('rule'), ownerFilter = document.getElementById('owner');
-const filters = [search, tierFilter, typeFilter, ruleFilter, ownerFilter];
+const decisionFilter = document.getElementById('decision');
+const filters = [search, tierFilter, typeFilter, ruleFilter, ownerFilter, decisionFilter];
 const decidable = () => [...rows.children].filter(row => !row.dataset.out && row.querySelector('.decide select'));
 function filter(){
   const q = search.value.trim().toLowerCase(); let shown = 0;
   [...rows.children].forEach(row => {
     const ok = (!tierFilter.value || row.dataset.tier === tierFilter.value) && (!typeFilter.value || row.dataset.type === typeFilter.value)
       && (!ruleFilter.value || row.dataset.id === ruleFilter.value) && (!ownerFilter.value || row.dataset.owner === ownerFilter.value)
+      && (!decisionFilter.value || row.dataset.decision === decisionFilter.value)
       && (!q || row.textContent.toLowerCase().includes(q));
     if (ok) { delete row.dataset.out; shown++; } else row.dataset.out = '1';
   });
@@ -424,7 +426,8 @@ function mark(row, text, kind){
   if (!badge) { badge = document.createElement('span'); badge.className = 'c'; decisionsTab.append(badge); }
   badge.textContent = unsaved ? unsaved + ' unsaved' : '';
 }
-function touched(row){ if (row.querySelector('select').value) mark(row, 'Draft, not saved', 'draft'); else mark(row, '', ''); }
+function touched(row){ if (row.querySelector('select').value) mark(row, 'Draft, not saved', 'draft');
+  else { const loaded = row.querySelector('.state').dataset; mark(row, loaded.text, loaded.kind); } }
 document.querySelectorAll('#rows .decide').forEach(box => ['input', 'change'].forEach(type => box.addEventListener(type, () =>
   touched(box.closest('details.row')))));
 // The page keeps nothing: leaving it with drafts not copied loses them, a bulk decision on hundreds of rows included.
@@ -447,7 +450,7 @@ document.getElementById('bulk-accept').addEventListener('click', () => {
   let accepted = 0, kept = 0, ownerless = 0;
   decidable().forEach(row => {
     const select = row.querySelector('select');
-    if (select.value) { kept++; return; }
+    if (select.value || row.dataset.decision === 'planned') { kept++; return; }
     fillOwner(row, bulkOwner.value.trim());
     if (!row.querySelector('input.owner').value.trim()) { ownerless++; return; }
     select.value = 'accept until'; row.querySelector('input.until').value = until;
@@ -1062,6 +1065,21 @@ def short(day, today):
     return f"{d.day} {MONTHS[d.month - 1]}" + ("" if d.year == int(today[:4]) else f" {d.year}")
 
 
+def planned(f):
+    """Decided to fix or delete, and not yet due: still a problem, so still in the list."""
+    return bool(f.get("decision")) and not f.get("baselined") and not f.get("expired")
+
+
+def decision_state(f):
+    return ("unverified" if f["status"] == "UNVERIFIED" else "planned" if planned(f) else "expired" if f.get("expired")
+            else "none")
+
+
+def decision_text(f, today):
+    d = f["decision"]
+    return f"{d['type']} {short(d['until'], today)}, {d['owner']}" + (f": {d['note']}" if d["note"] else "")
+
+
 def named_link(f):
     text = f["name"] if not f["workload"] or f["workload"] == f["name"] else f"{f['name']} ({f['workload']})"
     target = f"w-{anchor(f['workload'])}" if f["workload"] else f"f-{anchor(f['rule'] + f['arn'])}"
@@ -1069,16 +1087,22 @@ def named_link(f):
 
 
 def tier_phrase(report, tier):
-    """Resources in a tier and the verdict's words for them, deferred ones named.
+    """Resources in a tier and the verdict's words for them, decided ones named.
 
-    Counts what the snapshot observed, deferred or not: a decision accepts a risk, it does not undo a failure.
+    Counts what the snapshot observed, decided or not: a decision does not undo a failure. A resource counts as
+    planned or accepted only when every finding it has in the tier is decided.
     """
-    found = {f["arn"] for f in report["findings"] if f["tier"] == tier}
-    deferred = len({f["arn"] for f in report["findings"] if f["tier"] == tier and f.get("baselined")})
+    found = {}
+    for f in report["findings"]:
+        if f["tier"] == tier:
+            found.setdefault(f["arn"], []).append(f)
+    accepted = sum(all(f.get("baselined") for f in fs) for fs in found.values())
+    plans = sum(all(f.get("baselined") or planned(f) for f in fs) for fs in found.values()) - accepted
+    decided = ", ".join(f"{n} {word}" for n, word in ((plans, "planned"), (accepted, "accepted")) if n)
     words = {1: f"{plural(len(found), 'resource')} failing, nobody alerted",
              2: f"{plural(len(found), 'running resource')} with no alarm",
              3: f"{plural(len(found), 'resource')} failing; an alert route exists, delivery not verified"}.get(tier, "")
-    return len(found), words + (f" ({deferred} deferred by a decision)" if deferred else "")
+    return len(found), words + (f" ({decided})" if decided else "")
 
 
 def verdict(open_, report):
@@ -1404,11 +1428,11 @@ def views(kinds, findings, on):
 
 def todo_panel(todo, report, count):
     body = "".join(action_section(rule, items, open_=i == 0) for i, (rule, items) in enumerate(todo)) or \
-        '<p class="none">Nothing to do: every finding is fixed or decided.</p>'
+        '<p class="none">Nothing to do: every finding is fixed or its risk is accepted.</p>'
     return f"""<section class="panel" id="todo" data-tab="findings" data-name="To do" aria-labelledby="todo-h">
 {views(len(todo), count, "todo")}<h2 id="todo-h">To do</h2><p class="lead">One task per kind of problem, worst first. An alarm counts only when its action reaches someone: a confirmed subscriber or an on-call tool. Each starts with a read-only check, then the
 change the owner makes, then the resources it covers. Decide each one in <a href="#findings">All findings</a>, so the
-next review shows only what is new.</p>{body}</section>"""
+next review shows what is planned and what is new.</p>{body}</section>"""
 
 
 TYPE_PLURALS = {"function": "Functions", "queue": "Queues (not dead-letter queues)", "service": "ECS services",
@@ -1779,14 +1803,17 @@ or Add decisions to message, then send. The agent answers here. It can read the 
 
 
 def finding_row(f, today, report=None):
-    owner = "" if f["owner"] == "unknown" else f["owner"]
+    decision = f.get("decision")
+    owner = decision["owner"] if decision else "" if f["owner"] == "unknown" else f["owner"]
+    note = decision["note"] if planned(f) else ""
+    label = "Planned" if planned(f) else "Expired" if decision else ""
     pills = "".join([
         f'<span class="pill">{esc(TYPE_NAMES.get(f["type"], f["type"]))}</span>',
         f'<span class="pill recent" title="created or changed in the last 30 days">changed {esc(f["changed"])}</span>' if f["recent"] else "",
         f'<a class="pill" href="#w-{esc(anchor(f["workload"]))}">{esc(f["workload"])}</a>' if f["workload"] else "",
     ])
     refs = ", ".join(x for x in (f["control"] and f"Security Hub {f['control']}", f["harness"]) if x)
-    expired = f'<p class="why"><b>Baseline expired.</b> {esc(f["expired"])}</p>' if f.get("expired") else ""
+    decided = f'<p class="why"><b>{label}:</b> {esc(decision_text(f, today))}</p>' if decision else ""
     change = (f'<p class="small">Change: in stack {esc(f["stack"])}, edit the template.</p>' if f["stack"] else
               command(change_label(f["rule"]), f["fix_command"]) if f["fix_command"] else "")
     ask = ""
@@ -1795,19 +1822,20 @@ def finding_row(f, today, report=None):
         ask = (f'<textarea id="{esc(ask_id)}" hidden>{esc(investigation(f, report["account"], report["region"], today))}'
                f'</textarea><p><button class="btn" type="button" data-copy="{esc(ask_id)}">Copy investigation request</button> '
                '<span class="small">For an agent, or to send to the owner.</span></p>')
+    short_state = f"{label}: {decision['type']} {short(decision['until'], today)}" if decision else ""
     state = "" if f["status"] == "UNVERIFIED" else (
-        '<span class="state expired">Baseline expired</span>' if f.get("expired") else '<span class="state"></span>')
+        f'<span class="state {label.lower()}" data-text="{esc(short_state)}" data-kind="{label.lower()}">{esc(short_state)}</span>')
     decide = "<div></div>" if f["status"] == "UNVERIFIED" else f"""
 <div class="decide"><b>Decision</b>
  <input class="owner" aria-label="owner of {esc(f['name'])}" placeholder="owner" value="{esc(owner)}">
  <select aria-label="decision for {esc(f['name'])}"><option value="">decide…</option><option value="fix by">fix by</option>
   <option value="accept until">accept until</option><option value="delete by">delete by</option></select>
  <input class="until" type="date" aria-label="date for {esc(f['name'])}" min="{esc(today)}">
- <input class="note" aria-label="note for {esc(f['name'])}" placeholder="why, ticket">
+ <input class="note" aria-label="note for {esc(f['name'])}" placeholder="why, ticket" value="{esc(note)}">
 </div>"""
-    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}" data-owner="{esc(f['owner'])}">
+    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}" data-owner="{esc(f['owner'])}" data-decision="{decision_state(f)}">
 <summary>{dot(f['tier'])}<b>{esc(f['title'])}</b><span class="name">{esc(f['name'])}</span><span class="small">{last_failure(f, today)}</span><span>{esc(f['owner'])}</span>{state}</summary>
-<div class="row-body"><div><p>{esc(f['detail'])}</p><p class="why">{esc(f['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>{expired}
+<div class="row-body"><div><p>{esc(f['detail'])}</p><p class="why">{esc(f['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>{decided}
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
 
 
@@ -1827,16 +1855,23 @@ def findings_panel(open_, today, report, harm="", tasks=0):
         label = report["rules"][f["rule"]]["title"]  # IDLE titles differ by type: one option for the rule
         kinds[f["rule"], label] = kinds.get((f["rule"], label), 0) + 1
         owners[f["owner"], f["owner"]] = owners.get((f["owner"], f["owner"]), 0) + 1
+    states = {"none": "not decided", "planned": "planned", "expired": "expired", "unverified": "can't be checked"}
+    split = {state: sum(decision_state(f) == state for f in open_) for state in states}
+    decision_options = "".join(f'<option value="{s}">{esc(states[s].capitalize())} ({split[s]})</option>'
+                               for s in ("none", "planned", "expired") if split[s])
+    decided = (f'<p class="small">{esc(", ".join(f"{n} {states[s]}" for s, n in split.items() if n))}.</p>'
+               if split["planned"] or split["expired"] else "")
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
 draft in this page until you copy the baseline and save it as baseline.json next to the snapshot. Filter the list to
 decide in bulk.</p>
-{harm}{views(tasks, len(open_), 'findings')}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
+{harm}{views(tasks, len(open_), 'findings')}{decided}<div class="tools"><input id="q" type="search" placeholder="Search names, owners, details" aria-label="Search findings">
 <select id="tier" aria-label="Filter by harm"><option value="">Any harm</option>{tier_options}</select>
 <select id="type" aria-label="Filter by type"><option value="">Any type</option>{type_options}</select>
 <select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
 <select id="owner" aria-label="Filter by owner"><option value="">Any owner</option>{options(owners)}</select>
+<select id="decision" aria-label="Filter by decision"><option value="">Any decision</option>{decision_options}</select>
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
 <button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button><span class="copy-status small"></span></div>
 <div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
@@ -1893,25 +1928,34 @@ Old <code>cf-templates-*</code> or <code>elasticbeanstalk-*</code> buckets may b
 
 
 def decisions_panel(findings, report):
-    baselined = [f for f in findings if f.get("baselined")]
-    baselined_html = "".join(f"<li><code>{esc(f['rule'])}</code> {esc(f['name'])}</li>" for f in baselined) or \
-        '<li class="none">None: this report was made without a baseline, or nothing in it still applies.</li>'
+    today = report["collected_at"][:10]
+
+    def listed(title, chosen, linked):
+        items = "".join(
+            f"<li><code>{esc(f['rule'])}</code> "
+            + (f'<a href="#f-{esc(anchor(f["rule"] + f["arn"]))}">{esc(f["name"])}</a>' if linked else esc(f["name"]))
+            + f": {esc(decision_text(f, today))}</li>" for f in sorted(chosen, key=lambda f: f["decision"]["until"]))
+        return f"<h3>{title} ({len(chosen)})</h3><ul>{items or '<li class=none>None.</li>'}</ul>"
+
+    loaded_html = (listed("Expired", [f for f in findings if f.get("expired")], True)
+                   + listed("Planned, still in All findings", [f for f in findings if planned(f)], True)
+                   + listed("Accepted risks, left out of All findings", [f for f in findings if f.get("baselined")], False))
     retired = "".join(f"<li><code>{esc(r)}</code></li>" for r in report["retired"]) or '<li class="none">None.</li>'
     unverified = report.get("unverified_decisions", [])
     unverified_html = "".join(f"<li><code>{esc(r)}</code></li>" for r in unverified) or '<li class="none">None.</li>'
     loaded = json.dumps(report.get("decisions", [])).replace("</", "<\\/")
     return f"""<section class="panel" id="decisions" role="tabpanel" aria-labelledby="tab-decisions">
-<h2>Decisions</h2><p class="lead">A decision keeps a finding out of the next report until its date. When the date passes,
-the finding comes back with the owner's name, so nothing is accepted forever by accident.</p>
+<h2>Decisions</h2><p class="lead">Accept until keeps a finding out of the next report's list until its date. Fix by and
+delete by keep it there, marked Planned, because the problem still exists. When a date passes, the finding is marked
+Expired with the owner's name, so nothing is accepted forever by accident.</p>
 <ol><li>In <a href="#findings">All findings</a>, open a finding and pick fix by, accept until or delete by, an owner and a
 date. It shows <b>Draft, not saved</b>: the page keeps nothing once closed.</li>
 <li>Copy the baseline. Each copied finding shows <b>Copied: save as baseline.json</b>. The copy holds the decisions
 this report was loaded with and your new ones, so save it over the old baseline.json next to the snapshot. A report
 scoped to a tag, workload or stack copies only the new ones: add them to the file's findings.</li>
-<li>Run the review again with <code>--baseline baseline.json</code>. Those findings leave All findings and are listed
-below as loaded from the baseline.</li></ol>
+<li>Run the review again with <code>--baseline baseline.json</code>. The decisions are listed below.</li></ol>
 <p><button class="btn primary copy-baseline" type="button">Copy baseline</button> <button class="btn agent send-baseline" type="button" hidden>Add decisions to message</button> <span class="copy-status small"></span></p>
-<h3 style="margin-top:22px">Loaded from the baseline ({len(baselined)})</h3><ul>{baselined_html}</ul>
+{loaded_html}
 <h3>Decisions that matched nothing ({len(report['retired'])})</h3><p class="small">This caller could read the
 resource's service, and the finding is gone: the resource is fixed or deleted. Remove these from baseline.json.</p>
 <ul>{retired}</ul>
@@ -2013,14 +2057,16 @@ def summary(report, html_path=""):
                 + (f". Question: {report['brief']['question']['text']}" if report["brief"]["question"] else ""), ""]
     out += [text(head) + ".", "", text(f"{last} {earlier}").strip(), "",
            "Open findings by harm: " + (", ".join(f"{TIERS[t][0].lower()} {counts[t]}" for t in ORDER if counts[t]) or "none")
-           + f"; {sum(1 for f in findings if f.get('baselined'))} kept out by the baseline.", "", "## Not read", ""]
+           + f"; {sum(map(planned, findings))} of these planned, {len(findings) - len(open_)} more with the risk accepted.", "", "## Not read", ""]
     out += [f"- {label}: {line}" for label, line, _, _ in not_read(report)]
     tier1 = {}
     for f in sorted((f for f in open_ if f["tier"] == 1), key=lambda f: (f["name"], not f["last_seen"])):
         tier1.setdefault(f["arn"], f)  # its failure; the missing alarm is what tier 1 means
     latest = sorted(tier1.values(), key=lambda f: f["last_seen"], reverse=True)  # stable: names stay in order on a tie
     out += ["", "## Failing, nobody alerted", ""] + ([
-        f"- {f['name']}: {lead(f)}. Likely owner {f['owner']}. Check: `{f['repro']}`"
+        f"- {f['name']}: {lead(f)}. "
+        + (f"Planned: {decision_text(f, report['collected_at'][:10])}. " if planned(f) else f"Likely owner {f['owner']}. ")
+        + f"Check: `{f['repro']}`"
         + (f"\n  Investigation request: {investigation(f, report['account'], report['region'], report['collected_at'][:10])}"
            if f["rule"] in QUESTIONS and i < SUMMARY_REQUESTS else "")
         for i, f in enumerate(latest[:SUMMARY_TIER1])] or ["- None."])

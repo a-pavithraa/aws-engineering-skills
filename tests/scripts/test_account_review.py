@@ -1360,6 +1360,43 @@ class BaselineTest(unittest.TestCase):
         self.assertIn("expired on 2026-12-01", by_name[("LAMBDA_RUNTIME", "arv-old-runtime")]["expired"])
         self.assertEqual(len(report["retired"]), 1)
 
+    def test_only_an_accepted_risk_leaves_the_list(self):
+        plain = review.build(snapshot("client_shaped"))
+        failing = [f for f in plain["findings"] if f["tier"] == 1]
+        count = len({f["arn"] for f in failing})
+        for reason, kind, note, hidden in (("fix by: OPS-1 <b>", "fix by", "OPS-1 <b>", False), ("delete by", "delete by", "", False),
+                                           ("accept until: ok", "accept until", "ok", True), ("(see the\nwiki)", "accept until", "(see the wiki)", True)):
+            for expires, expired in (("2099-01-31", False), ("2020-01-31", True)):
+                with self.subTest(reason=reason, expired=expired):
+                    entries = [{**self.entry(f, expires), "reason": reason} for f in failing]
+                    for entry in entries:
+                        entry["root"] = plain["root"]
+                    report = review.build(snapshot("client_shaped"), entries)
+                    decided = [f for f in report["findings"] if f.get("decision")]
+                    self.assertEqual(len(failing), len(decided))
+                    self.assertEqual({"type": kind, "owner": "team-a", "until": expires, "note": note}, decided[0]["decision"])
+                    self.assertEqual({hidden and not expired}, {f["baselined"] for f in decided})
+                    self.assertEqual({not hidden and not expired}, {render.planned(f) for f in decided})
+                    # a decision never improves how a resource is rated
+                    self.assertEqual([r["grade"] for r in plain["monitoring"]], [r["grade"] for r in report["monitoring"]])
+                    page = render.page(report)
+                    state = "expired" if expired else "planned"
+                    shown = 0 if hidden and not expired else len(failing)
+                    self.assertEqual(shown, len(re.findall(rf'<details class="row fold"[^>]* data-decision="{state}"', page)))
+                    self.assertNotIn("OPS-1 <b>", page.split('<script type="application/json" id="loaded-decisions">')[0])
+                    if shown:
+                        self.assertIn(f'<option value="{state}">{state.capitalize()} ({shown})</option>', page)
+                    if state == "planned" and not hidden:
+                        self.assertIn(f"failing, nobody alerted ({count} planned)", page)
+                        self.assertIn(f"Planned: {kind} 31 Jan 2099", page)
+
+    def test_a_resource_is_planned_only_when_all_its_failures_are(self):
+        finding = lambda rule, **more: {"rule": rule, "arn": "a", "tier": 1, **more}
+        plan = {"decision": {"type": "fix by"}}
+        one = lambda *findings: render.tier_phrase({"findings": list(findings)}, 1)[1]
+        self.assertEqual("1 resource failing, nobody alerted", one(finding("A", **plan), finding("B")))
+        self.assertEqual("1 resource failing, nobody alerted (1 planned)", one(finding("A", **plan), finding("B", baselined=True)))
+
     def test_entry_without_owner_is_refused(self):
         finding = review.build(snapshot("admin"))["findings"][0]
         with self.assertRaises(ValueError):
@@ -1415,7 +1452,7 @@ class ReportAccuracyTest(unittest.TestCase):
         count = render.plural(len({f["arn"] for f in failing}), "resource")
 
         self.assertEqual(f"{count} failing, nobody alerted", self.head(plain))
-        self.assertEqual(f"{count} failing, nobody alerted ({len({f['arn'] for f in failing})} deferred by a decision)",
+        self.assertEqual(f"{count} failing, nobody alerted ({len({f['arn'] for f in failing})} accepted)",
                          self.head(deferred))
         # with every failure deferred the headline names Decisions, where they are, not an empty filtered list
         status = render.status_line([f for f in deferred["findings"] if not f.get("baselined")], deferred)
