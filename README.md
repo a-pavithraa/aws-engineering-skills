@@ -76,7 +76,7 @@ python3 skills/aws-account-review/scripts/serve.py start /tmp/restricted.html
 
 Keep that terminal open. The server listens on `127.0.0.1` and prints a private URL containing an access token. Keep the URL and the conversation file beside the report private. Stop the server with **Ctrl+C**.
 
-**Save decisions** in the served report writes the owner, date and reason you picked to `baseline.json` beside the report. The next review that writes to that folder loads it: accepted risks leave the list until their date, and planned fixes stay, marked Planned.
+**Save decisions** in the served report writes the owner, date and reason you picked to `baseline.json` beside the report. The next review that writes to that folder loads it: accepted risks leave the list until their date, and planned fixes stay, marked Planned. When an earlier snapshot is beside the new one, Start here also says what changed since: what started failing, what is new, and what is no longer found, with the reason.
 
 **If the panel says “not listening”**, ask your coding agent to poll the same report path. The server queues messages until the agent reads them. It does not start a model.
 

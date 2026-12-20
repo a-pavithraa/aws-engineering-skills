@@ -149,6 +149,8 @@ code{font:12.5px/1.45 var(--mono);word-break:break-all}
 background:#f1f4f5;border:1px solid var(--line);white-space:nowrap}
 .pill.t1{border-color:var(--t1);color:var(--t1)}.pill.t2{border-color:var(--t2);color:#a6461a}.pill.t3{border-color:var(--t3);color:#806008}
 .pill.t4{border-color:var(--t4);color:var(--t4)}.pill.t5{border-color:var(--t5);color:#6b5d48}.pill.t0{border-color:var(--t0);color:var(--t0)}
+.pill.new{background:#e6f1f4;border-color:var(--act);color:var(--act);font-weight:600}
+.changes{margin:22px 0 0}.changes h2{margin:0 0 6px}.changes details{margin:4px 0}.changes ul{margin:4px 0 10px;padding-left:22px}.changes li{overflow-wrap:anywhere}
 .pill.recent{background:#fff3df;border-color:#e6b467}
 .cell{font-size:13px;white-space:nowrap}.cell.ok{color:#55703f}.cell.gap,.cell.gap a{color:#a6461a;font-weight:600}
 .cell.unknown{color:var(--t0)}.cell.na{color:var(--muted)}
@@ -375,7 +377,8 @@ const rows = document.getElementById('rows'), search = document.getElementById('
 const tierFilter = document.getElementById('tier'), typeFilter = document.getElementById('type');
 const ruleFilter = document.getElementById('rule'), ownerFilter = document.getElementById('owner');
 const decisionFilter = document.getElementById('decision');
-const filters = [search, tierFilter, typeFilter, ruleFilter, ownerFilter, decisionFilter];
+const newFilter = document.getElementById('fresh');  // only in a report compared with an earlier snapshot
+const filters = [search, tierFilter, typeFilter, ruleFilter, ownerFilter, decisionFilter, newFilter].filter(Boolean);
 const decidable = () => [...rows.children].filter(row => !row.dataset.out && row.querySelector('.decide select'));
 function filter(){
   const q = search.value.trim().toLowerCase(); let shown = 0;
@@ -383,6 +386,7 @@ function filter(){
     const ok = (!tierFilter.value || row.dataset.tier === tierFilter.value) && (!typeFilter.value || row.dataset.type === typeFilter.value)
       && (!ruleFilter.value || row.dataset.id === ruleFilter.value) && (!ownerFilter.value || row.dataset.owner === ownerFilter.value)
       && (!decisionFilter.value || row.dataset.decision === decisionFilter.value)
+      && (!newFilter?.value || row.dataset.new)
       && (!q || row.textContent.toLowerCase().includes(q));
     if (ok) { delete row.dataset.out; shown++; } else row.dataset.out = '1';
   });
@@ -1418,6 +1422,76 @@ def lower_priority(open_):
             '<a href="#cost">Cost</a> · <a href="#findings">All findings</a></p>')
 
 
+def since(report):
+    """When the earlier snapshot was read: its day, with the time when that is today's."""
+    then, today = report["changes"]["since"], report["collected_at"][:10]
+    return f"{then[11:16]} UTC today" if then[:10] == today else short(then, today)
+
+
+CHANGE_KINDS = (  # group, one, many, what the group means
+    ("worse", "resource now failing with nobody alerted", "resources now failing with nobody alerted", ""),
+    ("better", "resource no longer failing with nobody alerted", "resources no longer failing with nobody alerted",
+     "A failure that stopped may have been fixed, or not happened again yet. Old errors stay in the list until they leave the window."),
+    ("new", "new finding", "new findings", "Marked New in All findings, where a filter shows only these."),
+    ("gone", "finding no longer found", "findings no longer found", "Only those that say \u201cnow passes\u201d meet the rule now."),
+    ("unchecked", "finding could not be checked this time", "findings could not be checked this time",
+     "Found last time. This review lacked access it needs to look again, so each may still be there."))
+
+
+def changes_panel(report):
+    """What is different from the earlier snapshot, each group closed behind its count."""
+    changes = report.get("changes")
+    if not changes:
+        return ""
+    today = report["collected_at"][:10]
+    listed = {f["id"] for f in report["findings"] if not f.get("baselined")}
+
+    def item(r):
+        name = f"<b>{esc(r['name'])}</b>"
+        if r["id"] in listed:
+            name = f'<a href="#f-{esc(anchor(r["rule"] + r["arn"]))}">{name}</a>'
+        decided = f' <span class="small">Decided: {esc(decision_text(r, today))}.</span>' if r.get("decision") else ""
+        return f'<li>{name}: {esc(r["title"])}{"; " + esc(r["why"]) if r["why"] else ""}.{decided}</li>'
+    groups = "".join(
+        f'<details><summary>{plural(len(rows), one, many)}</summary>{f"""<p class="small">{note}</p>""" if note else ""}'
+        f'<ul{paged(PAGE["findings"], len(rows))}>{"".join(map(item, rows))}</ul></details>'
+        for kind, one, many, note in CHANGE_KINDS for rows in [changes[kind]] if rows)
+    notes = changes_notes(report)
+    return (f'<section class="changes"><h2>Since {esc(since(report))}</h2>{groups or "<p>No change.</p>"}'
+            f'{f"""<p class="small">{esc(notes)}</p>""" if notes else ""}</section>')
+
+
+def changes_notes(report):
+    changes = report["changes"]
+    n = len(changes["uncompared"])
+    return " ".join(x for x in (
+        f"{plural(n, 'finding')} could not be compared: the two snapshots were read with different access." if n else "",
+        "This scope matched nothing in the earlier snapshot, so resources deleted since may be missing here."
+        if changes.get("scope_unknown") else "") if x)
+
+
+SUMMARY_CHANGES = 10  # rows per group: the summary must stay a few KB
+
+
+def changes_summary(report):
+    changes = report.get("changes")
+    if not changes:
+        return []
+    out = ["", f"## Since {since(report)}", ""]
+    for kind, one, many, _ in CHANGE_KINDS:
+        rows = changes[kind]
+        if rows:
+            out.append(f"- {plural(len(rows), one, many)}:")
+            out += [f"  - {r['name']}: {r['title']}" + (f"; {r['why']}" if r["why"] else "")
+                    + (f" (decided: {decision_text(r, report['collected_at'][:10])})" if r.get("decision") else "")
+                    for r in rows[:SUMMARY_CHANGES]]
+            if len(rows) > SUMMARY_CHANGES:
+                out.append(f"  - {len(rows) - SUMMARY_CHANGES} more in the report, on Start here")
+    if not any(changes[kind] for kind, *_ in CHANGE_KINDS):
+        out.append("- No change.")
+    return out + ([f"- {changes_notes(report)}"] if changes_notes(report) else [])
+
+
 def overview(open_, report, todo, workloads):
     first = "".join(
         f'<li data-finding="{esc(items[0]["rule"] + " " + items[0]["arn"])}"><div><a href="#a-{esc(anchor(rule))}">{esc(ACTIONS.get(rule, rule))}</a>'
@@ -1452,7 +1526,7 @@ def overview(open_, report, todo, workloads):
                   f'<section class="first-actions"><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody '
                   f'hears about come before tidying.</p><ol class="first">{first}</ol>{owner_question(brief)}</section>')
     return f"""<section class="panel" id="start" role="tabpanel" aria-labelledby="tab-start">
-{partial_view(report)}{priorities}{lower_priority(open_)}<div class="cols"><div><h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
+{partial_view(report)}{priorities}{lower_priority(open_)}{changes_panel(report)}<div class="cols"><div><h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
 first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}</div>
 <div><h2>What this review read</h2><p class="lead">What it did not read is not a pass.</p>{not_read_html(report)}
 <h2>Account hygiene</h2><p class="lead">How much of the account follows the basics.</p>
@@ -1958,8 +2032,8 @@ def finding_row(f, today, report=None):
  <input class="until" type="date" aria-label="date for {esc(f['name'])}" min="{esc(today)}">
  <input class="note" aria-label="note for {esc(f['name'])}" placeholder="why, ticket" value="{esc(note)}">
 </div>"""
-    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}" data-owner="{esc(f['owner'])}" data-decision="{decision_state(f)}">
-<summary>{dot(f['tier'])}<b>{esc(f['title'])}</b><span class="name">{esc(f['name'])}</span><span class="small">{last_failure(f, today)}</span><span>{esc(f['owner'])}</span>{state}</summary>
+    return f"""<details class="row fold" id="f-{esc(anchor(f['rule'] + f['arn']))}" data-id="{esc(f['rule'])}" data-resource="{esc(f['arn'])}" data-tier="{f['tier']}" data-type="{esc(f['type'])}" data-owner="{esc(f['owner'])}" data-decision="{decision_state(f)}"{" data-new=1" if f.get("new") else ""}>
+<summary>{dot(f['tier'])}<b>{esc(f['title'])}{' <span class="pill new">New</span>' if f.get('new') else ''}</b><span class="name">{esc(f['name'])}</span><span class="small">{last_failure(f, today)}</span><span>{esc(f['owner'])}</span>{state}</summary>
 <div class="row-body"><div><p>{esc(f['detail'])}</p><p class="why">{esc(f['why'])}{' (' + esc(refs) + ')' if refs else ''}</p>{decided}
 <p>{pills} <span class="small">{esc(owner_note(f))}</span></p>{command("Check", f["repro"], True)}{change}{ask}{agent_box(f)}</div>{decide}</div></details>"""
 
@@ -1991,6 +2065,9 @@ def findings_panel(open_, today, report, harm="", tasks=0):
                                for s in ("none", "planned", "expired") if split[s])
     decided = (f'<p class="small">{esc(", ".join(f"{n} {states[s]}" for s, n in split.items() if n))}.</p>'
                if split["planned"] or split["expired"] else "")
+    added = sum(bool(f.get("new")) for f in open_)
+    fresh = (f'<select id="fresh" aria-label="Filter by age"><option value="">New or not</option>'
+             f'<option value="1">New since {esc(since(report))} ({added})</option></select>' if added else "")
     return f"""<section class="panel" id="findings" role="tabpanel" aria-labelledby="tab-findings">
 <h2>All findings</h2><p class="lead">Every open finding, worst first. Open one for the read-only command that shows it,
 the change that fixes it, and the decision: an owner, fix by, accept until or delete by, and a date. A decision stays a
@@ -2001,6 +2078,7 @@ draft in this page until you save it. Filter the list to decide in bulk.</p>
 <select id="rule" aria-label="Filter by finding"><option value="">Any finding</option>{options(kinds)}</select>
 <select id="owner" aria-label="Filter by owner"><option value="">Any owner</option>{options(owners)}</select>
 <select id="decision" aria-label="Filter by decision"><option value="">Any decision</option>{decision_options}</select>
+{fresh}
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
 {SAVE_BUTTONS}</div>
 <div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
@@ -2182,7 +2260,7 @@ def summary(report, html_path=""):
                 + (f". Question: {report['brief']['question']['text']}" if report["brief"]["question"] else ""), ""]
     out += [text(head) + ".", "", text(f"{last} {earlier}").strip(), "",
            "Open findings by harm: " + (", ".join(f"{TIERS[t][0].lower()} {counts[t]}" for t in ORDER if counts[t]) or "none")
-           + f"; {sum(map(planned, findings))} of these planned, {len(findings) - len(open_)} more with the risk accepted.", "", "## Not read", ""]
+           + f"; {sum(map(planned, findings))} of these planned, {len(findings) - len(open_)} more with the risk accepted.", *changes_summary(report), "", "## Not read", ""]
     out += [f"- {label}: {line}" for label, line, _, _ in not_read(report)]
     tier1 = {}
     for f in sorted((f for f in open_ if f["tier"] == 1), key=lambda f: (f["name"], not f["last_seen"])):
