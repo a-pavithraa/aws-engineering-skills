@@ -32,7 +32,7 @@ python "${CLAUDE_SKILL_DIR}/scripts/collect.py" --list-regions [--profile P]
 python "${CLAUDE_SKILL_DIR}/scripts/collect.py" --region us-east-1 [--region …] [--profile P] [--role-arn ARN] [--cost] --out ~/account-review
 python "${CLAUDE_SKILL_DIR}/scripts/review.py" ~/account-review/snapshot-<account>-<region>-<time>.json \
     --html ~/account-review/report-<region>.html --summary ~/account-review/summary-<region>.md \
-    [--json ~/account-review/findings-<region>.json] [--baseline PATH | --no-baseline] \
+    [--json ~/account-review/findings-<region>.json] [--baseline PATH | --no-baseline] [--previous SNAPSHOT | --no-previous] \
     [--prowler ~/account-review/prowler/prowler-output-<id>.ocsf.json] \
     [--evidence ~/account-review/evidence-<region>.json] [--notes ~/account-review/notes-<region>.json]     [--scope tag:KEY=VALUE | workload:NAME | stack:NAME]
 python "${CLAUDE_SKILL_DIR}/scripts/review.py" SNAPSHOT --find "words for the product"
@@ -49,7 +49,7 @@ When the owner names a product, team or workload in words ("how well is the book
 
 A scope is the matching resources plus everything linked to them, because a team's DLQs, log groups and volumes are often untagged; each such resource gets a `TAG_MISSING` finding with the command to tag it. Denied calls and spend stay account-wide.
 
-For many teams, collect once with the broadest read access available and run `review.py SNAPSHOT --by-tag Project --html ~/account-review/teams.html`: one report and summary per value of the tag, and an index to hand round. Teams need no AWS access and no tag names to read theirs. `--by-tag` takes `--baseline` and `--prowler` only; it refuses `--scope`, `--json`, `--evidence`, `--notes` and `--summary`, which belong to a single report. A `--baseline` path that is not a file is refused too, so a typo cannot pass for a first review.
+For many teams, collect once with the broadest read access available and run `review.py SNAPSHOT --by-tag Project --html ~/account-review/teams.html`: one report and summary per value of the tag, and an index to hand round. Teams need no AWS access and no tag names to read theirs. `--by-tag` takes `--baseline`, `--previous` and `--prowler` only; it refuses `--scope`, `--json`, `--evidence`, `--notes` and `--summary`, which belong to a single report. A `--baseline` path that is not a file is refused too, so a typo cannot pass for a first review.
 
 ## Your reply
 
@@ -89,7 +89,7 @@ The snapshot and report hold account IDs, resource names, user names and CloudTr
 
 The page opens on a status line (resources failing with nobody alerted, running with no alarm, failing with an alert route, each filtering All findings) and the latest unalarmed failure with its day, then six tabs (seven with Prowler output: Security). Tasks, workloads and findings are collapsed rows that open in place; long lists are paged in the browser (all of it shows without JavaScript):
 
-- **Start here:** what the review did not read (security without Prowler, spend without `--cost`, denied calls), then one priority list: your decisions from `--notes`, folded to a line each, with any failing, unalerted resource they do not cite named under them; without decisions, the five first actions. Then one line for what is not urgent, the workloads at risk, account hygiene as ratios (log groups that never expire, buckets without lifecycle, resources nobody owns, idle or empty) and owners.
+- **Start here:** what the review did not read (security without Prowler, spend without `--cost`, denied calls), then one priority list: your decisions from `--notes`, folded to a line each, with any failing, unalerted resource they do not cite named under them; without decisions, the five first actions. Then one line for what is not urgent, what changed since the last review (when there was one), the workloads at risk, account hygiene as ratios (log groups that never expire, buckets without lifecycle, resources nobody owns, idle or empty) and owners.
 - **Monitoring:** one row per live function, queue, ECS service, load balancer, EventBridge rule, Connect instance, state machine and API: logs kept, an alarm on the way it fails (errors, backlog, 5xx or unhealthy hosts, failed deliveries, rejected calls, failed executions), failed events kept, stream failures bounded, tracing, Container Insights, flow logs, and whether the alert reaches anyone (delivered, subscribed, unknown, none). Each *missing* cell links to its finding. Each row has a computed rating (at risk, can be better, can't tell, good), and the tab lists what is done well and what can be better per check; quote these, do not grade resources yourself. This is the gap teams that test only that things work tend to have.
 - **To do** (All findings → *By kind of problem*; no tab of its own): one task per kind of problem, worst first. Each starts with a read-only **Check** on one resource, then the **Change** the owner makes, for the alarm rules a **Prevent it next time** step (the aws-iac-team-harness check that stops a new one, and the Well-Architected practice, from `references/well-architected.json`), then every resource with its owner, a 90-day traffic sparkline for failing ones, and its check and change commands. Change commands alter the account: the owner runs them, never the agent. A resource in a CloudFormation stack is fixed in its template instead.
 - **Workloads:** workloads (resources that trigger each other, share a dead-letter queue, a load balancer or a stack), worst first, each row saying why its resources belong together, the most important finding (a failure first, with the day it was last seen) and its owner. Opened, a workload shows the first thing to check with its read-only command, a left-to-right drawing with labelled arrows (and the same links in words), your note on it if you wrote one, and a note when a queue fell behind on the days the function it feeds failed: a coincidence to test, not a root cause. Notes link to the decision on the finding they cite.
@@ -113,6 +113,19 @@ Lead your summary with tier 1 and the owner's answer to the question above. Say 
 Each finding has the CLI command that reproduces it. Run two or three of them yourself before presenting the report; if one disagrees with the report, the snapshot is stale or a rule is wrong. Say which.
 
 Owners come from tags (`owner`, `team`, `project`…), then CloudFormation stack, then the CloudTrail creator when it is a person, not an AWS service or an EC2 instance acting through its role (last 90 days only), else `unknown` with a hint from the name (`test`, `-dev`, `copy`). `unknown` is a finding for the owner to settle, not a reason to delete. Resources AWS services create and maintain (Quick Setup, canaries, Control Tower, CloudTrail and Config buckets, `cf-templates-*`) are listed with their creation date and not reviewed: the account cannot fix them, though an old `cf-templates-*` or `elasticbeanstalk-*` bucket may be a leftover worth deleting.
+
+## Since the last review
+
+Keep the earlier snapshots in `~/account-review`. `review.py` finds the newest earlier one of the same account and region beside SNAPSHOT, reviews it again with today's rules, prints which one it used and says on Start here and in the summary what changed. `--previous` names another (use it when the newest is only hours old), `--no-previous` turns it off. The first review has no such section.
+
+On a repeat review, lead with the resources now failing with nobody alerted, then what is new. Keep the report's words for the rest:
+
+- **No longer found** is not fixed. Each finding says why it is gone: only "now passes" means it meets the rule now. "No traffic now", "now idle", "deleted" and "no failure in the last 90 days" are not repairs; say which one it is.
+- **No longer failing with nobody alerted** means the failure stopped or an alert route now exists. Errors from before stay listed until they leave the 90-day window, so a repaired function is still in the list.
+- **Could not be checked this time** names what this review could not read. Say the findings may still be there.
+- Findings that **could not be compared** were read with different access in the two snapshots. Do not call them new.
+
+An accepted risk that starts failing is named here with its decision, and stays accepted: ask its owner whether it still should be.
 
 ## Decisions and the baseline
 

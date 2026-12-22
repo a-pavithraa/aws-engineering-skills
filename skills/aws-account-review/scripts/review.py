@@ -2,8 +2,8 @@
 """Review a snapshot from collect.py: findings ranked by harm, owners, and a self-contained HTML report.
 
 Usage:
-    python review.py SNAPSHOT [--baseline PATH | --no-baseline] [--prowler prowler.ocsf.json] --html report.html [--json findings.json]
-                     [--evidence evidence.json] [--notes notes.json]
+    python review.py SNAPSHOT [--baseline PATH | --no-baseline] [--previous PATH | --no-previous] [--prowler prowler.ocsf.json]
+                     --html report.html [--json findings.json] [--evidence evidence.json] [--notes notes.json]
 
 --evidence writes what the agent needs to explain the worst workloads; the agent writes notes.json from it (see
 SKILL.md) and --notes renders those notes, labelled as the agent's, after checking every finding they cite exists
@@ -11,7 +11,10 @@ and that their command only reads.
 
 Decisions come from baseline.json beside --html, where serve.py saves them, unless --baseline names another file.
 
-Offline and deterministic: the same snapshot (and baseline) gives the same bytes. "Today" is the
+What changed since the last review comes from the newest earlier snapshot of the same account and region beside
+SNAPSHOT, reviewed again with today's rules, unless --previous names another.
+
+Offline and deterministic: the same snapshots (and baseline) give the same bytes. "Today" is the
 snapshot's collection date, so baseline expiry and runtime deprecation are judged as of collection.
 
 Tiers, by harm:
@@ -368,6 +371,7 @@ TRIGGER_CALLS = (("lambda", "get_policy"), ("lambda", "list_event_source_mapping
                  ("resourcegroupstaggingapi", "get_resources"), ("cloudwatch", "get_metric_data"))
 
 Result = namedtuple("Result", "id root status detail fix findings")
+Examined = namedtuple("Examined", "snapshot review findings state")
 
 
 class Snapshot:
@@ -988,7 +992,8 @@ class Review:
     def evaluate(self):
         findings, state = [], {}
         blind_triggers = any(self.s.blind(*call) for call in TRIGGER_CALLS)
-        stacks_readable = bool(self.s.find("cloudformation", "describe_stacks")) and not self.s.blind("cloudformation", "describe_stacks")
+        stacks_readable = bool(self.s.find("cloudformation", "describe_stacks")) and not any(
+            self.s.blind("cloudformation", operation) for operation in ("describe_stacks", "list_stack_resources"))
         is_dlq = {e[1] for e in self.edges if e[2] in ("dead-letter", "destination OnFailure")}
 
         def add(rule, res, detail, repro, status="FAIL", days=(), monthly=0.0, since=""):
@@ -1621,9 +1626,13 @@ def readers(resource):
 
 
 # Services a rule reasons from beyond the resource's own: when one is denied, the rule's silence proves nothing.
-# Observability rules follow the alarm chain to its SNS subscribers; IDLE needs tags, stacks and every trigger source.
-RULE_READERS = {rule: {"sns"} for rule in RULES if rule.endswith("_NOT_OBSERVED") or rule == "ALARM_TOPIC_UNVERIFIED"}
-RULE_READERS["IDLE"] = {"resourcegroupstaggingapi", "cloudformation", "lambda", "events", "sns"}
+# Observability rules follow the alarm chain to its SNS subscribers, or through an EventBridge rule; IDLE needs tags, stacks and every trigger source.
+RULE_READERS = {rule: {"sns", "events"} for rule in RULES if rule.endswith("_NOT_OBSERVED") or rule == "ALARM_TOPIC_UNVERIFIED"}
+RULE_READERS["IDLE"] = {"resourcegroupstaggingapi", "cloudformation", "lambda", "events", "sns", "scheduler", "pipes"}
+RULE_READERS["LAMBDA_ASYNC_FAILURE"] = {"events", "scheduler", "s3", "sns"}
+# Whether a queue is a dead-letter queue, and so which rules judge it, is read from what sends its failures there.
+for _rule in ("SQS_DLQ", "SQS_NOT_OBSERVED", "DLQ_NOT_OBSERVED", "DLQ_HAS_MESSAGES"):
+    RULE_READERS[_rule] = RULE_READERS.get(_rule, set()) | {"lambda", "events"}
 RULE_READERS["ELB_NO_TARGETS"] = {"elbv2"}
 RULE_READERS["ALARM_ORPHANED"] = {service for service, _ in ALARM_TARGETS.values()}
 
@@ -2131,21 +2140,155 @@ def load_notes(notes, findings, workloads, edges=()):
     return sorted(clean, key=lambda n: n["workload"])
 
 
+def examine(data):
+    snapshot = Snapshot(data)
+    review = Review(snapshot)
+    return Examined(snapshot, review, *review.evaluate())
+
+
+# Configuration rules that judge use: no longer found can mean busier, not changed.
+USAGE = {"LAMBDA_PC_UNUSED", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED"}
+
+
+def compare(before, now):
+    """What changed between two snapshots of one account and region, both reviewed with today's rules.
+
+    A missing finding proves nothing by itself: traffic may have stopped, or a permission may be gone. So a change counts
+    only where both snapshots could have shown it, and each finding that is gone carries the reason."""
+    was, found = ({finding_id(f): f for f in e.findings if f["status"] == "FAIL"} for e in (before, now))
+    was_unverified, unverified = ({finding_id(f) for f in e.findings if f["status"] == "UNVERIFIED"} for e in (before, now))
+    there, here = before.review.resources, now.review.resources
+    called = [{c["service"] for c in e.snapshot.calls} for e in (before, now)]
+    # A service only the other snapshot called was never read here: an older collector, not an empty account.
+    was_blind, blind = (
+        {(c["service"], c["operation"]) for c in e.snapshot.calls if c["status"] in ("denied", "error")}
+        | {(service, "never called") for service in others - own}
+        for e, own, others in ((before, called[0], called[1]), (now, called[1], called[0])))
+
+    def unread(gaps, services):
+        return {gap for gap in gaps if gap[0] in services}
+
+    def services(rule, arn):
+        return readers(arn) | RULE_READERS.get(rule, set())
+
+    def same_access(wanted):
+        return unread(was_blind, wanted) == unread(blind, wanted)
+
+    def created(arn):
+        """Not there before, and the earlier snapshot could have listed it."""
+        own = readers(arn) - {"cloudwatch"}
+        return arn in here and arn not in there and unread(was_blind, own) <= unread(blind, own)
+
+    def is_new(key, finding):
+        rule, arn = finding["rule"], finding["arn"]
+        if created(arn):
+            return True
+        wanted = services(rule, arn)
+        if before.state.get(arn, {}).get("idle"):  # an idle resource had only its IDLE finding
+            wanted |= RULE_READERS["IDLE"]
+        return key not in was_unverified and (arn in there or arn not in here) and same_access(wanted)
+
+    def gone(key, finding):
+        """(group, reason)"""
+        rule, arn = finding["rule"], finding["arn"]
+        if arn in there and arn not in here and not unread(blind, readers(arn) - {"cloudwatch"}):
+            return "gone", "deleted"
+        idle = rule not in WASTE and now.state.get(arn, {}).get("idle")
+        if idle and same_access(services(rule, arn) | RULE_READERS["IDLE"]):
+            return "gone", "now idle, so only that is reported"
+        if key in unverified or unread(blind, services(rule, arn)):
+            unreadable = sorted(f"{service}:{operation}" if operation != "never called" else f"{service} (never called)"
+                                for service, operation in unread(blind, services(rule, arn)))
+            return "unchecked", "not readable this time" + (f": {', '.join(unreadable)}" if unreadable else "")
+        if idle or not same_access(services(rule, arn)):  # found then, perhaps, only for what could not be read
+            return "uncompared", ""
+        if rule not in CONFIGURATION | WASTE and before.state.get(arn, {}).get("live") and not now.state.get(arn, {}).get("live"):
+            return "gone", "no traffic now, which is not a fix"
+        if rule in WASTE | USAGE:
+            return "gone", "no longer looks unused"
+        if rule in render.FAILURES and finding["days"]:  # the others see only the moment of the snapshot
+            return "gone", f"no failure in the last {now.snapshot.data.get('window_days', 90)} days"
+        if rule in CONFIGURATION or rule.endswith("_NOT_OBSERVED") or rule == "LAMBDA_ASYNC_FAILURE":
+            return "gone", "now passes"
+        return "gone", "not seen this time"
+
+    def row(finding, why):
+        title = IDLE_TITLES.get(finding["type"]) if finding["rule"] == "IDLE" else None
+        return {"id": finding_id(finding), "rule": finding["rule"], "arn": finding["arn"], "name": finding["name"],
+                "title": title or RULES[finding["rule"]][0], "why": why}
+
+    def unalerted(examined):
+        """Resource -> the failure that puts it in tier 1 (its missing alarm, when no failure rule names it)."""
+        out = {}
+        for f in examined.findings:
+            if tier(f, examined.state) == 1 and (f["arn"] not in out or f["rule"] in render.FAILURES):
+                out[f["arn"]] = f
+        return out
+
+    def why_worse(arn):
+        s = before.state.get(arn, {})
+        if arn not in there:
+            return "created since then"
+        if not s.get("live"):
+            return "had no traffic then"
+        return "was failing then too, but an alert route existed" if s.get("now") else "was not failing then"
+
+    def why_better(arn):
+        s = now.state.get(arn, {})
+        if not s.get("live"):
+            return "no traffic now, which is not a fix"
+        if s.get("now"):
+            return "still failing, but an alert route now exists"
+        days = [f["days"][-1] for f in found.values() if f["arn"] == arn and f["rule"] in render.FAILURES and f["days"]]
+        return f"last failed {render.short(max(days), now.snapshot.today.isoformat())}" if days else "nothing failing now"
+
+    failed, failing = unalerted(before), unalerted(now)
+    judged = {"cloudwatch", "sns", "events"}
+    worse = [row(f, why_worse(arn)) for arn, f in failing.items()
+             if arn not in failed and (created(arn) or arn in there and same_access(readers(arn) | judged))]
+    better = [row(f, why_better(arn)) for arn, f in failed.items()
+              if arn not in failing and arn in here and not unread(blind, readers(arn)) and same_access(readers(arn) | judged)
+              and not (now.state.get(arn, {}).get("now") and now.state[arn].get("observed") is None)]
+    fresh = {key for key, f in found.items() if key not in was and is_new(key, f)}
+    groups = {"worse": worse, "better": better, "new": [row(found[key], "") for key in fresh], "gone": [], "unchecked": [],
+              "uncompared": [row(f, "") for key, f in found.items() if key not in was and key not in fresh]}
+    for key, finding in was.items():
+        if key not in found:
+            group, why = gone(key, finding)
+            groups[group].append(row(finding, why))
+    return {"since": before.snapshot.data["collected_at"],
+            **{kind: sorted(rows, key=lambda r: (RULE_ORDER[r["rule"]], r["arn"])) for kind, rows in groups.items()}}
+
+
+CHANGES = ("worse", "better", "new", "gone", "unchecked", "uncompared")
+
+
+def scoped(changes, previous, spec, members, here):
+    """Only this scope's changes. A resource now outside it is named only if it was in it and is deleted."""
+    try:
+        old = resolve_scope(previous.review, previous.review.workloads(), spec)[1]
+    except ValueError:  # nothing carried the tag, workload or stack then, or tags could not be read
+        old, changes = set(), {**changes, "scope_unknown": True}
+    return {**changes, **{kind: [r for r in changes[kind] if r["arn"] in members or (r["arn"] in old and r["arn"] not in here)]
+                          for kind in CHANGES}}
+
+
 def decision_of(entry):
     """A baseline entry as the report shows it. A reason without a known type is an accepted risk, as it always was."""
     kind, note = re.fullmatch(r"\s*(?:(fix by|accept until|delete by)\b)?[\s:]*(.*)", entry["reason"], re.DOTALL).groups()
     return {"type": kind or "accept until", "owner": entry["owner"], "until": entry["expires"], "note": " ".join(note.split())}
 
 
-def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
-    snapshot = Snapshot(data)
-    review = Review(snapshot)
-    findings, state = review.evaluate()
+def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None, previous=None):
+    snapshot, review, findings, state = now = examine(data)
+    changes = compare(previous, now) if previous else None
     labels = review.workloads()
     scope_info, members = None, None
     if scope:
         scope_info, members, missing = resolve_scope(review, labels, scope)
         findings = [f for f in findings if f["arn"] in members] + missing
+        if changes:
+            changes = scoped(changes, previous, scope, members, review.resources)
         review.resources = {arn: res for arn, res in review.resources.items() if arn in members}
     recent_after = snapshot.collected_at - timedelta(days=RECENT_DAYS)
     for finding in findings:
@@ -2231,6 +2374,14 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
         finding["baselined"] = index not in kept and decision["type"] == "accept until"
         if index in kept and kept[index] != finding["fix"]:
             finding["expired"] = kept[index]
+    if changes:
+        fresh = {r["id"] for r in changes["new"]}
+        for finding in findings:
+            finding["new"] = finding["id"] in fresh
+        # all loaded ones: a resource deleted since is no longer among the scope's members
+        every = {(e["id"], e["resource"]): decision_of(e) for e in loaded if e["root"] == root and e.get("resource")}
+        for item in (r for kind in CHANGES for r in changes[kind] if (r["rule"], r["arn"]) in every):
+            item["decision"] = every[item["rule"], item["arn"]]
     owners = {}
     for res in review.resources.values():
         source = review.owner(res)[1]
@@ -2257,8 +2408,33 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None):
         # some are leftovers the account can delete (cf-templates-*, elasticbeanstalk-*): show their age
         "aws_managed": sorted(r["name"] + (f" (created {r['created']:%Y-%m-%d})" if r["created"] else "")
                               for r in review.resources.values() if review.managed(r)),
+        **({"changes": changes} if changes else {}),
         "retired": retired, "unverified_decisions": hidden, "decisions": decisions, "rules": {k: {"title": v[0], "why": v[1], "control": v[2], "harness": v[3]} for k, v in RULES.items()},
     }
+
+
+def load_previous(path, data):
+    """The earlier snapshot, examined. ValueError when it is not one of the same account and region."""
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: not readable as JSON ({error})") from error
+    if not isinstance(previous, dict) or not {"account", "region", "collected_at", "calls"} <= set(previous):
+        raise ValueError(f"{path}: not a snapshot from collect.py")
+    if (previous["account"], previous["region"]) != (data["account"], data["region"]):
+        raise ValueError(f"{path}: it is of {previous['account']}:{previous['region']}, not {data['account']}:{data['region']}")
+    if datetime.fromisoformat(previous["collected_at"]) >= datetime.fromisoformat(data["collected_at"]):
+        raise ValueError(f"{path}: collected {previous['collected_at']}, not before this snapshot")
+    return examine(previous)
+
+
+def find_previous(snapshot, data):
+    """The newest earlier snapshot of the same account and region beside this one, by the names collect.py gives them."""
+    name = re.compile(re.escape(f"snapshot-{data['account']}-{data['region']}-") + r"(\d{8}T\d{4})Z\.json")
+    read = datetime.fromisoformat(data["collected_at"]).astimezone(timezone.utc).strftime("%Y%m%dT%H%M")
+    earlier = [(m[1], path) for path in snapshot.resolve().parent.iterdir() for m in [name.fullmatch(path.name)]
+               if m and m[1] < read]
+    return max(earlier)[1] if earlier else None
 
 
 def main(argv=None):
@@ -2267,6 +2443,10 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--baseline", type=Path, help="the decisions to apply; default: baseline.json beside --html, if there is one")
     source.add_argument("--no-baseline", action="store_true", help="apply no decisions, even if baseline.json is there")
+    earlier = parser.add_mutually_exclusive_group()
+    earlier.add_argument("--previous", type=Path, help="the snapshot to compare with; default: the newest earlier one of the "
+                                                       "same account and region beside SNAPSHOT")
+    earlier.add_argument("--no-previous", action="store_true", help="do not say what changed since an earlier snapshot")
     parser.add_argument("--html", type=Path, help="the report; with --by-tag, the index page, the teams' files beside it")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--prowler", type=Path, help="Prowler output for the same account (prowler aws -M json-ocsf)")
@@ -2318,6 +2498,16 @@ def main(argv=None):
         except ValueError as error:
             parser.error(f"--baseline {args.baseline}: {error}")
         print(f"{len(entries)} decision(s) loaded from {args.baseline.resolve()}")
+    previous, beside_it = None, None if args.previous or args.no_previous else find_previous(args.snapshot, data)
+    if args.previous or beside_it:
+        path = args.previous or beside_it
+        try:
+            previous = load_previous(path, data)
+            print(f"Compared with {path} ({previous.snapshot.collected_at:%Y-%m-%d %H:%M} UTC)")
+        except ValueError as error:
+            if args.previous:
+                parser.error(f"--previous {error}")
+            print(f"Warning: the report does not say what changed since the last review. {error}", file=sys.stderr)
     prowler = json.loads(args.prowler.read_text(encoding="utf-8")) if args.prowler else None
     written = json.loads(args.notes.read_text(encoding="utf-8")) if args.notes else {}
     notes = written.get("notes", [])
@@ -2329,11 +2519,11 @@ def main(argv=None):
     def serve(page):
         return f'To read it with the owner: python "{HERE / "serve.py"}" start "{page}"{where}'
     if args.by_tag:
-        code = by_tag(data, args.by_tag, entries, prowler, args.html)
+        code = by_tag(data, args.by_tag, entries, prowler, args.html, previous)
         if code == 0:
             print(serve("TEAM-REPORT.html"))
         return code
-    report = build(data, entries, prowler, notes, args.scope, brief)
+    report = build(data, entries, prowler, notes, args.scope, brief, previous)
     if args.evidence:
         args.evidence.write_text(json.dumps(evidence(report), indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     args.html.write_text(render.page(report), encoding="utf-8", newline="\n")
@@ -2355,7 +2545,7 @@ def main(argv=None):
     return 0
 
 
-def by_tag(data, key, entries, prowler, index):
+def by_tag(data, key, entries, prowler, index, previous=None):
     """One collection, one report per team: every value of the tag gets its own scoped report and summary."""
     review = Review(Snapshot(data))
     values = sorted({t[key] for arn, t in review.tags.items() if t.get(key) and arn in review.resources})
@@ -2364,7 +2554,7 @@ def by_tag(data, key, entries, prowler, index):
         return 1
     rows = []
     for value in values:
-        report = build(data, entries, prowler, (), f"tag:{key}={value}")
+        report = build(data, entries, prowler, (), f"tag:{key}={value}", previous=previous)
         stem = f"{index.stem}-{render.anchor(value)}"
         html = index.with_name(stem + ".html")
         html.write_text(render.page(report), encoding="utf-8", newline="\n")

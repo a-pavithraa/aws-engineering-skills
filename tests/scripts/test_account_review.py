@@ -99,6 +99,12 @@ class BlindnessTest(unittest.TestCase):
         self.assertEqual("arv-stack", admin["arv-stack-queue"]["stack"])  # with access, the stack is known again
 
 
+    def test_a_stack_whose_resources_cannot_be_listed_still_protects_its_queue(self):
+        report = review.build(deny(snapshot("admin"), "cloudformation", "list_stack_resources"))
+        [idle] = [f for f in report["findings"] if f["rule"] == "IDLE" and f["name"] == "arv-stack-queue"]
+        self.assertEqual("UNVERIFIED", idle["status"])  # deleting a stack's queue breaks the stack
+
+
 class DenialPropertyTest(unittest.TestCase):
     """Whatever subset of calls is denied, the review neither crashes nor claims what it could not see."""
 
@@ -1259,6 +1265,238 @@ console.log(JSON.stringify([rows.map(r => [r.entry.id, r.state, r.type, r.note])
         self.assertEqual(["https://t.example/OPS-1"], [p["text"] for p in parts if p["link"]])
         self.assertEqual("see https://t.example/OPS-1, then javascript:alert(1) <b>", "".join(p["text"] for p in parts))
         self.assertEqual(["n", "g"], changed)
+
+
+def later(data, days=30):
+    """The same account read again: every date moves with the collection, so nothing has changed."""
+    return shift(copy.deepcopy(data), days)
+
+
+def shift(data, days):
+    moved = datetime.fromisoformat(data["collected_at"]) + timedelta(days=days)
+    data["collected_at"] = moved.isoformat()
+    for call in data["calls"]:
+        if (call["service"], call["operation"]) == ("cloudwatch", "get_metric_data"):
+            for result in (r for page in call["pages"] for r in page["MetricDataResults"]):
+                result["Timestamps"] = [(review.to_dt(t) + timedelta(days=days)).isoformat() for t in result["Timestamps"]]
+    return data
+
+
+def metric_values(data, label, values):
+    """Replace a metric's daily values, the last one on the day before the collection."""
+    end = datetime.fromisoformat(data["collected_at"]).replace(hour=0, minute=0) - timedelta(days=1)
+    days = [(end - timedelta(days=i)).isoformat() for i in range(len(values))][::-1]
+    call = next(c for c in data["calls"] if (c["service"], c["operation"]) == ("cloudwatch", "get_metric_data"))
+    for page in call["pages"]:
+        page["MetricDataResults"] = [r for r in page["MetricDataResults"] if r["Label"] != label]
+    call["pages"][0]["MetricDataResults"].append({"Label": label, "Timestamps": days, "Values": values})
+    return data
+
+
+class SinceLastReviewTest(unittest.TestCase):
+    """What changed between two snapshots, and never more than both of them can show."""
+
+    def changes(self, before, now, **kwargs):
+        return review.build(now, previous=review.examine(before), **kwargs)["changes"]
+
+    def whys(self, rows, name=None):
+        return {r["rule"]: r["why"] for r in rows if name in (None, r["name"])}
+
+    def test_the_same_account_read_again_has_no_change(self):
+        for caller in ("admin", "client_shaped"):
+            with self.subTest(caller=caller):
+                data = snapshot(caller)
+                report = review.build(later(data, 1), previous=review.examine(data))
+                self.assertEqual({kind: [] for kind in review.CHANGES}, {kind: report["changes"][kind] for kind in review.CHANGES})
+                self.assertIn("No change.", render.page(report))
+                self.assertIn("- No change.", render.summary(report))
+
+    def test_a_first_review_says_nothing_about_changes(self):
+        report = review.build(snapshot("admin"))
+        self.assertNotIn("changes", report)
+        page = render.page(report)
+        self.assertNotIn('class="changes"', page)
+        self.assertNotIn('id="fresh"', page)
+        self.assertNotIn("## Since", render.summary(report))
+
+    def test_losing_access_is_never_progress_and_finds_nothing_new(self):
+        for caller in ("admin", "client_shaped"):
+            before = snapshot(caller)
+            examined = review.examine(snapshot(caller))
+            for service, operation in sorted({(c["service"], c["operation"]) for c in before["calls"]}):
+                with self.subTest(caller=caller, denied=f"{service}:{operation}"):
+                    found = review.compare(examined, review.examine(deny(later(before, 1), service, operation)))
+                    self.assertEqual([], found["new"])
+                    self.assertEqual([], found["worse"])
+                    self.assertEqual([], found["better"])
+                    self.assertEqual([], found["gone"])
+
+    def test_access_gained_does_not_make_old_problems_new(self):
+        now = review.examine(later(snapshot("admin"), 1))
+        for service, operation in sorted({(c["service"], c["operation"]) for c in snapshot("admin")["calls"]}):
+            with self.subTest(allowed=f"{service}:{operation}"):
+                found = review.compare(review.examine(deny(snapshot("admin"), service, operation)), now)
+                self.assertEqual(([], [], [], []), tuple(found[kind] for kind in ("new", "worse", "better", "gone")))
+
+    def test_a_service_an_older_collector_never_read_is_not_compared(self):
+        before, now = snapshot("admin"), later(snapshot("admin"), 1)
+        for older, newer in ((True, False), (False, True)):
+            a, b = copy.deepcopy(before), copy.deepcopy(now)
+            for data, drop in ((a, older), (b, newer)):
+                if drop:
+                    data["calls"] = [c for c in data["calls"] if c["service"] != "lambda"]
+            found = self.changes(a, b)
+            with self.subTest(missing="before" if older else "now"):
+                self.assertEqual([], found["new"])
+                self.assertEqual(set(), {r["why"] for r in found["gone"]} - {"now idle, so only that is reported"})
+                self.assertTrue(found["uncompared"] if older else found["unchecked"])
+
+    def test_traffic_that_stopped_is_not_a_fix(self):
+        before, now = snapshot("admin"), later(snapshot("admin"), 1)
+        for call in now["calls"]:
+            if (call["service"], call["operation"]) == ("cloudwatch", "get_metric_data"):
+                for result in (r for page in call["pages"] for r in page["MetricDataResults"]):
+                    result.update(Timestamps=[], Values=[])
+        found = self.changes(before, now)
+        whys = [r["why"] for r in found["gone"] + found["better"]]
+        self.assertTrue(whys)
+        self.assertNotIn("now passes", whys)
+        self.assertIn("no traffic now, which is not a fix", whys)
+
+    def test_each_finding_that_is_gone_says_why(self):
+        before = snapshot("admin")
+        now = later(before, 1)
+        functions = next(c for c in now["calls"] if (c["service"], c["operation"]) == ("lambda", "list_functions"))["pages"][0]["Functions"]
+        next(f for f in functions if f["FunctionName"] == "arv-no-alarm")["TracingConfig"] = {"Mode": "Active"}
+        deleted = next(f for f in functions if f["FunctionName"] == "arv-alarm-no-action")
+        functions.remove(deleted)
+        metric_values(now, "AWS/Lambda|Errors|Sum|arv-failing", [0.0, 0.0])
+        found = self.changes(before, now)
+        whys = self.whys(found["gone"], "arv-failing")
+        self.assertEqual("now passes", self.whys(found["gone"], "arv-no-alarm")["LAMBDA_TRACING"])
+        self.assertEqual("no failure in the last 90 days", whys["LAMBDA_ERRORS"])
+        self.assertEqual({"deleted"}, set(self.whys(found["gone"], "arv-alarm-no-action").values()))
+        self.assertIn("arv-failing", [r["name"] for r in found["better"]])
+
+    def test_an_emptied_dead_letter_queue_proves_nothing_about_the_days_between(self):
+        before, now = snapshot("admin"), later(snapshot("admin"), 1)
+        for call in now["calls"]:
+            if (call["service"], call["operation"]) == ("sqs", "get_queue_attributes"):
+                call["pages"][0]["Attributes"]["ApproximateNumberOfMessages"] = "0"
+        whys = {r["why"] for r in self.changes(before, now)["gone"] if r["rule"] == "DLQ_HAS_MESSAGES"}
+        self.assertEqual({"not seen this time"}, whys)
+
+    def test_a_repaired_failure_shows_although_old_errors_are_still_in_the_window(self):
+        before = snapshot("admin")
+        now = metric_values(later(before, 30), "AWS/Lambda|Errors|Sum|arv-failing", [50.0] + [0.0] * 20)
+        metric_values(now, "AWS/Lambda|Invocations|Sum|arv-failing", [50.0] * 21)
+        found = self.changes(before, now)
+        self.assertNotIn("LAMBDA_ERRORS", self.whys(found["gone"], "arv-failing"))
+        [why] = self.whys(found["better"], "arv-failing").values()
+        self.assertRegex(why, r"^last failed \d+ [A-Z][a-z]{2}")
+
+    def test_a_resource_that_starts_failing_unheard_is_named_even_when_its_risk_was_accepted(self):
+        now = later(snapshot("admin"), 1)
+        before = metric_values(snapshot("admin"), "AWS/Lambda|Errors|Sum|arv-failing", [0.0, 0.0])
+        alarm = next(f for f in review.build(copy.deepcopy(now))["findings"] if (f["rule"], f["name"]) == NOT_OBSERVED[:1] + ("arv-failing",))
+        entries = [{"id": rule, "root": "111122223333:us-west-2", "resource": alarm["arn"], "owner": "team-a", "expires": "2099-01-01",
+                    "reason": "accept until: known"} for rule in ("LAMBDA_NOT_OBSERVED", "LAMBDA_ERRORS")]
+        report = review.build(now, entries, previous=review.examine(before))
+        [row] = [r for r in report["changes"]["worse"] if r["name"] == "arv-failing"]
+        self.assertEqual(("LAMBDA_ERRORS", "was not failing then"), (row["rule"], row["why"]))
+        self.assertEqual("accept until", row["decision"]["type"])
+        self.assertTrue(all(f["baselined"] for f in report["findings"] if f["id"] == row["id"]))  # named, not reopened
+        self.assertIn("Decided: accept until", render.page(report))
+
+    def test_a_resource_created_since_then_has_only_new_findings(self):
+        for caller in ("admin", "client_shaped"):  # also where subscribers were unreadable both times
+            with self.subTest(caller=caller):
+                now, before = later(snapshot(caller), 1), snapshot(caller)
+                functions = next(c for c in before["calls"] if (c["service"], c["operation"]) == ("lambda", "list_functions"))["pages"][0]
+                functions["Functions"] = [f for f in functions["Functions"] if f["FunctionName"] != "arv-failing"]
+                report = review.build(now, previous=review.examine(before))
+                mine = {f["id"] for f in report["findings"] if f["name"] == "arv-failing" and f["status"] == "FAIL"}
+                self.assertTrue(mine)
+                self.assertLessEqual(mine, {r["id"] for r in report["changes"]["new"]})
+                self.assertIn("created since then", self.whys(report["changes"]["worse"], "arv-failing").values())
+                page = render.page(report)
+                self.assertEqual(len(report["changes"]["new"]), page.count(" data-new=1"))
+                self.assertIn(f'New since {render.since(report)} ({len(report["changes"]["new"])})', page)
+                ids = {html.unescape(i) for i in re.findall(r' id="([^"]+)"', page)}
+                self.assertEqual(set(), {html.unescape(t) for t in re.findall(r'href="#([^"]+)"', page)} - ids)
+
+    def test_a_team_sees_its_own_changes_and_nobody_elses(self):
+        before, now = snapshot("admin"), later(snapshot("admin"), 1)
+        for name in ("arv-desk-api", "arv-failing"):  # one of the team's, one of nobody's
+            functions = next(c for c in now["calls"] if (c["service"], c["operation"]) == ("lambda", "list_functions"))["pages"][0]
+            functions["Functions"] = [f for f in functions["Functions"] if f["FunctionName"] != name]
+        report = review.build(now, scope="tag:Project=arv-desk", previous=review.examine(before))
+        names = {r["name"] for kind in review.CHANGES for r in report["changes"][kind]}
+        self.assertIn("arv-desk-api", names)
+        self.assertNotIn("arv-failing", render.page(report))
+        outside = {r["name"] for r in self.changes(before, now)["gone"]} - names
+        self.assertIn("arv-failing", outside)
+
+    def test_a_resource_that_changed_team_is_neither_new_nor_gone(self):
+        before, now = snapshot("admin"), later(snapshot("admin"), 1)
+        for call in now["calls"]:
+            if (call["service"], call["operation"]) == ("resourcegroupstaggingapi", "get_resources"):
+                for page in call["pages"]:
+                    for item in page["ResourceTagMappingList"]:
+                        for tag in item["Tags"]:
+                            if tag["Value"] == "arv-desk":
+                                tag["Value"] = "arv-renamed"
+        report = review.build(now, scope="tag:Project=arv-renamed", previous=review.examine(before))
+        self.assertEqual([], [r for kind in review.CHANGES for r in report["changes"][kind]])
+        self.assertTrue(report["changes"]["scope_unknown"])
+        self.assertIn("matched nothing in the earlier snapshot", render.page(report))
+
+    def run_review(self, folder, *extra, name="snapshot-111122223333-us-west-2-{}.json", days=1):
+        data = later(snapshot("admin"), days)
+        path = folder / name.format(datetime.fromisoformat(data["collected_at"]).strftime("%Y%m%dT%H%MZ"))
+        path.write_text(json.dumps(data), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = review.main([str(path), "--html", str(folder / "report.html"), *map(str, extra)])
+            except SystemExit as stopped:
+                code = stopped.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_newest_earlier_snapshot_of_the_account_and_region_is_compared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertNotIn("Compared with", self.run_review(folder, days=1)[1])  # the first review
+            self.run_review(folder, days=5)
+            self.run_review(folder, days=40)
+            for other in ("snapshot-111122223333-us-west-20-20261211T0814Z.json", "snapshot-999999999999-us-west-2-20261211T0814Z.json"):
+                (folder / other).write_text("{}", encoding="utf-8")
+            code, out, err = self.run_review(folder, days=10)
+            self.assertEqual((0, ""), (code, err))
+            day = (datetime.fromisoformat(snapshot("admin")["collected_at"]) + timedelta(days=5)).strftime("%Y-%m-%d")
+            self.assertIn(f"({day} 0", out)
+            self.assertIn('class="changes"', (folder / "report.html").read_text(encoding="utf-8"))
+            self.assertNotIn("Compared with", self.run_review(folder, "--no-previous", days=10)[1])
+            self.assertNotIn('class="changes"', (folder / "report.html").read_text(encoding="utf-8"))
+
+    def test_a_bad_explicit_snapshot_stops_and_a_bad_found_one_only_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "broken.json").write_text("{", encoding="utf-8")
+            (folder / "other.json").write_text(json.dumps({**snapshot("admin"), "region": "eu-west-1"}), encoding="utf-8")
+            (folder / "newer.json").write_text(json.dumps(later(snapshot("admin"), 9)), encoding="utf-8")
+            for name, said in (("absent.json", "not readable"), ("broken.json", "not readable"), ("other.json", "eu-west-1"),
+                               ("newer.json", "not before")):
+                with self.subTest(name=name):
+                    code, _, err = self.run_review(folder, "--previous", folder / name)
+                    self.assertEqual(2, code)
+                    self.assertIn(said, err)
+                    self.assertFalse((folder / "report.html").exists())
+            (folder / "snapshot-111122223333-us-west-2-20261201T0000Z.json").write_text("{", encoding="utf-8")
+            code, _, err = self.run_review(folder)
+            self.assertEqual(0, code)
+            self.assertIn("Warning: the report does not say what changed", err)
+            self.assertNotIn('class="changes"', (folder / "report.html").read_text(encoding="utf-8"))
 
 
 class StandaloneSkillTest(unittest.TestCase):
