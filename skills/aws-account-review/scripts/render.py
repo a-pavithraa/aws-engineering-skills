@@ -217,7 +217,7 @@ table.rank td{vertical-align:top}.rank td:first-child{display:flex;gap:10px}.num
 .tools input[type=search]{min-width:240px}.tools select{max-width:260px}
 .bulk{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:-4px 0 14px;padding:10px 12px;background:var(--wash);border:1px solid var(--line)}
 .bulk[hidden]{display:none}.bulk p{flex:1 1 100%;margin:0}
-.bulk input{font:inherit;font-size:14px;padding:4px 7px;border:1px solid var(--line);border-radius:4px;background:var(--sheet)}
+.bulk input,.bulk select{font:inherit;font-size:14px;padding:4px 7px;border:1px solid var(--line);border-radius:4px;background:var(--sheet)}
 .rows{background:var(--sheet);border:1px solid var(--line)}
 .rowhead,details.row>summary{display:grid;grid-template-columns:8px 10px minmax(0,2fr) minmax(0,1.6fr) 92px minmax(0,1fr) 150px;
 gap:4px 12px;align-items:start;padding:9px 12px}
@@ -241,7 +241,7 @@ details.task>summary>*:nth-child(n+2),details.wl>summary>*:nth-child(n+2){grid-c
 details.row>summary>*:nth-child(n+2){grid-column:3}.row-body{grid-template-columns:1fr;padding-left:12px}
 .tools input[type=search]{min-width:0;width:100%}}
 @media print{.cmdline code{white-space:normal}.cmdline code span{display:inline-block;max-width:100%;overflow-wrap:anywhere}
-nav.tabs,.tools,.decide,.pager,button{display:none}.js .panel{display:block}
+nav.tabs,.tools,.decide,.bulk,.pager,button{display:none}.js .panel{display:block}
 [data-page]>tr[hidden]{display:table-row}[data-page]>details[hidden]{display:block}}
 .agent-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.agent-acts[hidden]{display:none}
 details.row.queued>summary{box-shadow:inset 3px 0 0 var(--act)}
@@ -436,11 +436,13 @@ function mark(row, text, kind){
 }
 function touched(row){ if (row.querySelector('select').value) mark(row, 'Draft, not saved', 'draft');
   else { const loaded = row.querySelector('.state').dataset; mark(row, loaded.text, loaded.kind); } }
-document.querySelectorAll('#rows .decide').forEach(box => ['input', 'change'].forEach(type => box.addEventListener(type, () =>
-  touched(box.closest('details.row')))));
+document.querySelectorAll('#rows .decide').forEach(box => ['input', 'change'].forEach(type => box.addEventListener(type, () => {
+  const row = box.closest('details.row');
+  delete row.unfilled; touched(row); showProgress();
+})));
 // Drafts live only in the page: leaving it loses them, a bulk decision on hundreds of rows included.
 window.addEventListener('beforeunload', e => { if (rows.querySelector('.state.draft')) e.preventDefault(); });
-const bulkOwner = document.getElementById('bulk-owner'), bulkStatus = document.getElementById('bulk-status');
+const bulkOwner = document.getElementById('bulk-owner'), bulkStatus = document.querySelector('#bulk .all-status');
 function fillOwner(row, owner){
   const box = row.querySelector('input.owner');
   if (!owner || box.value.trim()) return false;
@@ -452,22 +454,56 @@ document.getElementById('bulk-set-owner').addEventListener('click', () => {
   const shown = decidable(), set = shown.filter(row => fillOwner(row, owner)).length;
   bulkStatus.textContent = 'Owner ' + owner + ' set on ' + set + '; ' + (shown.length - set) + ' already had one';
 });
-document.getElementById('bulk-accept').addEventListener('click', () => {
-  const until = document.getElementById('bulk-until').value, note = document.getElementById('bulk-note').value.trim();
-  if (!until) { bulkStatus.textContent = 'Pick the date the risk is accepted until'; return; }
-  let accepted = 0, kept = 0, ownerless = 0;
-  decidable().forEach(row => {
-    const select = row.querySelector('select');
-    if (select.value || ['planned', 'accepted'].includes(row.dataset.decision)) { kept++; return; }
-    fillOwner(row, bulkOwner.value.trim());
-    if (!row.querySelector('input.owner').value.trim()) { ownerless++; return; }
-    select.value = 'accept until'; row.querySelector('input.until').value = until;
-    if (note && !row.querySelector('input.note').value.trim()) row.querySelector('input.note').value = note;
-    touched(row); accepted++;
+// One decision for many findings, as drafts. A finding's own draft, or its saved decision until that expires, always wins.
+// What an earlier click filled in (row.unfilled is what was there first) is filled in again, unless edited since.
+function decideAll(targets, type, until, owner, note, overGuess){
+  const result = {set: 0, kept: 0, ownerless: 0};
+  targets.forEach(row => {
+    const [select, date, who, why] = ['select', 'input.until', 'input.owner', 'input.note'].map(part => row.querySelector(part));
+    if (row.unfilled) { [date.value, who.value, why.value] = row.unfilled; select.value = ''; delete row.unfilled; }
+    if (select.value || ['planned', 'accepted'].includes(row.dataset.decision)) { result.kept++; return; }
+    const before = [date.value, who.value, why.value];
+    if (owner && (!who.value.trim() || overGuess && who.value === who.defaultValue)) who.value = owner;
+    if (who.value.trim()) {
+      row.unfilled = before; select.value = type; date.value = until; why.value = why.value.trim() || note; result.set++;
+    } else result.ownerless++;
+    touched(row);
   });
-  bulkStatus.textContent = (accepted ? 'Accepted until ' + until + ' on ' + accepted + ', not saved yet' : 'None accepted')
-    + (kept ? '; ' + kept + ' kept their own decision' : '') + (ownerless ? '; ' + ownerless + ' have no owner: write one above' : '');
-});
+  return result;
+}
+function decideBar(bar, targets, overGuess){
+  const value = name => bar.querySelector('.all-' + name).value.trim(), status = bar.querySelector('.all-status');
+  bar.querySelector('.all-apply').addEventListener('click', () => {
+    const type = value('type'), until = value('until');
+    if (!type || !until) { status.textContent = 'Pick a decision and a date first'; return; }
+    const {set, kept, ownerless} = decideAll(targets(), type, until, value('owner'), value('note'), overGuess);
+    status.textContent = (set ? type + ' ' + until + ' on ' + set + ', not saved yet' : 'None changed')
+      + (kept ? '; ' + kept + ' kept their own decision' : '') + (ownerless ? '; ' + ownerless + ' have no owner: write one here' : '');
+    showProgress();
+  });
+}
+decideBar(document.getElementById('bulk'), decidable, false);
+// In Cost, each kind of waste is decided as a group: its table links to the rows that hold the decisions.
+const wasteGroups = [...document.querySelectorAll('#cost details[data-kept]')].map(group => ({group,
+  kept: JSON.parse(group.dataset.kept).map(arn => [group.dataset.rule, root, arn].join(' ')),
+  rows: [...group.querySelectorAll('td.name a')].map(a => document.getElementById(a.getAttribute('href').slice(1)))
+    .filter(row => row && row.querySelector('.decide select'))}));
+wasteGroups.forEach(({group, rows}) => decideBar(group.querySelector('.bulk'), () => rows, true));
+function progress(types, unsaved){
+  const count = type => types.filter(t => t === type).length;
+  if (types.every(t => !t)) return '';
+  return [[count('delete by'), 'to delete'], [count('fix by'), 'to fix'], [count('accept until'), 'kept'], [count(''), 'undecided']]
+    .filter(([n]) => n).map(([n, word]) => n + ' ' + word).join(', ') + (unsaved ? '; ' + unsaved + ' not saved yet' : '');
+}
+function showProgress(){
+  wasteGroups.forEach(({group, kept, rows}) => {
+    const types = rows.map(row => row.querySelector('select').value || (['planned', 'accepted'].includes(row.dataset.decision)
+      ? describe(saved.get([row.dataset.id, root, row.dataset.resource].join(' ')), today).type : ''));
+    const text = progress(types.concat(kept.filter(key => saved.has(key)).map(() => 'accept until')),
+                          rows.filter(row => row.querySelector('.state.draft')).length);
+    group.querySelector('.progress').textContent = text;
+  });
+}
 // Served by serve.py, the page saves decisions and has an Agent panel. Opened as a file, it can only hand them over.
 const agent = window.REVIEW_AGENT, store = agent && agent.decisions;
 const loaded = JSON.parse(document.getElementById('loaded-decisions').textContent);
@@ -527,6 +563,7 @@ function handOver(done, verb){
   const [found, skipped] = drafts();
   const [entries, kept] = merged(loaded, found.map(d => d.entry), scoped);
   found.forEach(d => mark(d.row, done, 'copied'));
+  showProgress();
   status(scoped ? found.length + ' new decision(s) ' + verb + '. This page is scoped: add them to the findings in baseline.json, keeping the rest' + skipped
                 : entries.length + ' decision(s) ' + verb + ' (' + kept + ' loaded, ' + found.length + ' new)' + skipped);
   return JSON.stringify({findings: entries}, null, 2) + '\\n';
@@ -558,6 +595,7 @@ function showSaved(){
   notice.querySelector('span').textContent = changed.size + (changed.size === 1 ? ' saved change to decisions is' : ' saved changes to decisions are')
     + " not in this report's counts yet.";
   drawDecisions(changed);
+  showProgress();
 }
 function cell(...content){ const td = document.createElement('td'); td.append(...content); return td; }
 function anchorTo(href, text){
@@ -613,7 +651,10 @@ document.querySelectorAll('.save-decisions').forEach(button => button.addEventLi
   if (!found.length) { status('No decision with an owner and a date to save' + skipped); return; }
   save(found.map(d => ({was: saved.get(keyOf(d.entry)) || null, now: d.entry})),
        'Saved ' + found.length + (found.length === 1 ? ' decision' : ' decisions') + ' to ' + store.file + skipped,
-       () => found.forEach(d => { d.row.querySelector('select').value = ''; d.row.querySelector('.state').textContent = ''; }));
+       () => {
+         found.forEach(d => { delete d.row.unfilled; d.row.querySelector('select').value = ''; d.row.querySelector('.state').textContent = ''; });
+         document.querySelectorAll('.all-status').forEach(said => { said.textContent = ''; });
+       });
 }));
 if (store) {
   document.querySelectorAll('.when-served').forEach(e => e.hidden = false);
@@ -1468,9 +1509,17 @@ def changes_notes(report):
     changes = report["changes"]
     n = len(changes["uncompared"])
     return " ".join(x for x in (
+        no_longer_paid(changes),
         f"{plural(n, 'finding')} could not be compared: the two snapshots were read with different access." if n else "",
         "This scope matched nothing in the earlier snapshot, so resources deleted since may be missing here."
         if changes.get("scope_unknown") else "") if x)
+
+
+def no_longer_paid(changes):
+    """What deleting saved. A resource back in use is still paid for, so only the deleted ones count."""
+    kinds = unused_by_kind([r for r in changes["gone"] if r["why"] == "deleted" and r["monthly"]])
+    return (f"Deleted since then: {', '.join(f'{label} {len(items)} ({money(total)})' for label, items, total in kinds)}. "
+            f"At list price, about {money(sum(total for *_, total in kinds))} a month less.") if kinds else ""
 
 
 SUMMARY_CHANGES = 10  # rows per group: the summary must stay a few KB
@@ -1821,7 +1870,18 @@ def unused_by_kind(priced):
             for key, items in sorted(groups.items(), key=lambda kv: (-sum(f["monthly"] for f in kv[1]), kv[0]))]
 
 
-def unused_groups(priced):
+DECISION_OPTIONS = ('<option value="">decide…</option><option value="fix by">fix by</option>'
+                    '<option value="accept until">accept until</option><option value="delete by">delete by</option>')
+
+
+def decide_together(who, today):
+    """The choice for many findings at once. The page writes it into each finding's own draft."""
+    return (f'<select class="all-type" aria-label="Decision for {esc(who)}">{DECISION_OPTIONS}</select>'
+            f'<input class="all-until" type="date" min="{esc(today)}" aria-label="Date for {esc(who)}">'
+            f'<input class="all-note" placeholder="why, ticket" aria-label="Note for {esc(who)}">')
+
+
+def unused_groups(priced, today, accepted=()):
     """One collapsed group per kind of waste, so a few hundred volumes do not bury two load balancers."""
     out = []
     for label, items, total in unused_by_kind(priced):
@@ -1833,11 +1893,19 @@ def unused_groups(priced):
         rows = "".join(f'<tr><td class="name"><a href="#f-{esc(anchor(f["rule"] + f["arn"]))}">{esc(f["name"])}</a></td>'
                        f'<td>{esc(f["detail"])}</td><td>{esc(f["owner"])}</td><td class="num">{money(f["monthly"])}</td></tr>'
                        for f in items)
-        out.append(f'<details class="task fold" id="u-{esc(anchor(rule + kind))}"><summary>{dot(items[0]["tier"])}'
+        kept = json.dumps([f["arn"] for f in accepted if (f["rule"], f["type"]) == (rule, kind)])
+        out.append(f'<details class="task fold" id="u-{esc(anchor(rule + kind))}" data-rule="{esc(rule)}" data-kept="{esc(kept)}">'
+                   f'<summary>{dot(items[0]["tier"])}'
                    f'<div><h3>{esc(label)}</h3><span class="small">{plural(len(items), "resource")}; likely owners {esc(top)}'
-                   f'{" and others" if len(owners) > 3 else ""}</span></div>'
+                   f'{" and others" if len(owners) > 3 else ""}</span><div class="small progress"></div></div>'
                    f'<span class="aside"><b>{money(total)}</b><span class="small">a month</span></span>'
-                   f'</summary><div class="body"><table><thead><tr><th>Resource</th><th>Why</th><th>Likely owner</th>'
+                   f'</summary><div class="body"><div class="bulk"><b>Decide for the group</b>{decide_together(label, today)}'
+                   f'<input class="all-owner" placeholder="owner (blank: each likely owner)" aria-label="Owner for {esc(label)}">'
+                   f'<button class="btn all-apply" type="button">Apply to all {len(items)}</button> '
+                   f'<span class="small all-status" aria-live="polite"></span><p class="small">For an exception, open the resource '
+                   f'below and decide it there: its own decision always wins. This covers the resources listed today, not later '
+                   f'ones, and deletes nothing in AWS.</p>{SAVE_BUTTONS}</div>'
+                   f'<table><thead><tr><th>Resource</th><th>Why</th><th>Likely owner</th>'
                    f'<th class="num">A month</th></tr></thead><tbody{paged(PAGE["table"], len(items))}>{rows}</tbody></table>'
                    f'</div></details>')
     return "".join(out)
@@ -1934,7 +2002,9 @@ def cost_panel(cost, report):
     idle, by_rule = idle_counts(open_)
     priced = sorted((f for f in open_ if f.get("monthly")), key=lambda f: (-f["monthly"], f["name"]))
     unused_html = (f'<p class="lead">About {money(sum(f["monthly"] for f in priced))} a month, estimated at us-east-1 prices, '
-                   'grouped by kind, costliest first.</p>' + unused_groups(priced) if priced else "")
+                   'grouped by kind, costliest first.</p>' + unused_groups(
+                       priced, report["collected_at"][:10], [f for f in report["findings"] if f.get("baselined") and f.get("monthly")])
+                   if priced else "")
     split = "; ".join(f'{plural(n, WASTE[rule])} in <a href="#a-{esc(anchor(rule))}">{esc(ACTIONS[rule])}</a>'
                       for rule, n in by_rule.items() if n)
     return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">
@@ -2076,8 +2146,7 @@ def finding_row(f, today, report=None):
     decide = "<div></div>" if f["status"] == "UNVERIFIED" else f"""
 <div class="decide"><b>Decision</b>
  <input class="owner" aria-label="owner of {esc(f['name'])}" placeholder="owner" value="{esc(owner)}">
- <select aria-label="decision for {esc(f['name'])}"><option value="">decide…</option><option value="fix by">fix by</option>
-  <option value="accept until">accept until</option><option value="delete by">delete by</option></select>
+ <select aria-label="decision for {esc(f['name'])}">{DECISION_OPTIONS}</select>
  <input class="until" type="date" aria-label="date for {esc(f['name'])}" min="{esc(today)}">
  <input class="note" aria-label="note for {esc(f['name'])}" placeholder="why, ticket" value="{esc(note)}">
 </div>"""
@@ -2131,11 +2200,10 @@ draft in this page until you save it. Filter the list to decide in bulk.</p>
 <span id="shown" class="small"></span> <button type="button" class="btn" id="show-all" hidden>Show all</button>
 {SAVE_BUTTONS}</div>
 <div class="bulk" id="bulk" hidden><b>For the <span id="bulk-n"></span> shown</b>
-<input id="bulk-owner" placeholder="owner" aria-label="Owner for the findings shown">
+<input id="bulk-owner" class="all-owner" placeholder="owner" aria-label="Owner for the findings shown">
 <button class="btn" type="button" id="bulk-set-owner">Set owner where empty</button>
-<span>accept until <input id="bulk-until" type="date" min="{esc(today)}" aria-label="Accept the risk until"></span>
-<input id="bulk-note" placeholder="why, ticket" aria-label="Why the risk is accepted">
-<button class="btn" type="button" id="bulk-accept">Accept risk</button> <span class="small" id="bulk-status" aria-live="polite"></span>
+{decide_together("the findings shown", today)}
+<button class="btn all-apply" type="button">Apply to all shown</button> <span class="small all-status" aria-live="polite"></span>
 <p class="small">Fills drafts in every row the filters show, on all pages. A row that already has a decision keeps it,
 and a row with no owner is skipped. Nothing is saved until you press
 <span class="when-served" hidden>Save decisions</span><span class="when-file">Download decisions</span>.</p></div>
@@ -2193,7 +2261,7 @@ def decisions_panel(report):
     return f"""<section class="panel" id="decisions" role="tabpanel" aria-labelledby="tab-decisions">
 <h2>Decisions</h2><p class="lead">Accept until keeps a finding out of the next report's list until its date. Fix by and
 delete by keep it there, marked Planned, because the problem still exists. When a date passes, the finding is marked
-Expired with the owner's name, so nothing is accepted forever by accident. Decide in <a href="#findings">All findings</a>.</p>
+Expired with the owner's name, so nothing is accepted forever by accident. Decide in <a href="#findings">All findings</a>, or for a kind of waste in <a href="#cost">Cost</a>.</p>
 <p>{SAVE_BUTTONS}</p><p class="small when-file">Save the download as <code>baseline.json</code> beside this report (a browser may
 name it <code>baseline (1).json</code>): the next review finds it there. Saving in place and reopening an accepted finding need
 the served report: ask the agent to serve it.</p>
