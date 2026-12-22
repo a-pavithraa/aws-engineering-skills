@@ -50,9 +50,10 @@ the same fixture; differences below.
 | `APIGW_CACHE_UNUSED` | A REST API stage with its cache cluster enabled and no `CacheHitCount` (by `ApiName` and `Stage`) in the window: priced by cache size, us-east-1 hourly rates | API Gateway pricing: billed hourly from the moment the cache is enabled | Not in Cost Optimization Hub or Prowler. REST APIs sharing a name are skipped, as for `APIGW_5XX`. Proved with injected data; not planted in the sandbox |
 | `DDB_CAPACITY_UNUSED` | A provisioned table whose busiest day's average consumption (daily `Consumed…CapacityUnits` sum / 86,400) stayed under 20 % of its provisioned read or write units, worth $1 a month or more | DynamoDB pricing: provisioned units billed hourly | A daily average hides minute peaks; the repro reads daily sums, so check 1-minute data before lowering. Global secondary indexes are not judged. Not in Cost Optimization Hub. Proved with injected data; not planted in the sandbox |
 | `KINESIS_SHARDS_UNUSED` | A provisioned stream that received nothing in the window, or with more than one shard whose busiest day averaged under 20 % of 1 MiB/s per shard: the saving is the shards beyond what that day needed | Kinesis pricing: shard-hours | A daily average; the 1,000 records/s per shard limit is not checked. On-demand streams are skipped. Proved with injected data; not planted in the sandbox |
-| `ALARM_ORPHANED` | A metric alarm in `INSUFFICIENT_DATA` whose dimension names a function, queue, load balancer, state machine, API, table, topic, stream or NAT gateway the readable listing does not hold (Lambda@Edge replica names and cross-account metrics skipped): tier 5, $0.10 a metric a month ($0.30 high resolution) | CloudWatch pricing | Not in Prowler or Cost Optimization Hub. A denied listing means no claim for its dimension. Proved with injected data; not planted in the sandbox |
+| `EC2_LOW_USE` | A running instance with at most 10 % average CPU and 5 MB of network traffic on 4 or more of the last 14 full days | Trusted Advisor "Low utilization Amazon EC2 instances" (`Qch7DwouX1`), same limits | Priced on demand for the share of days it was barely used, when its type and system are in `ec2-prices.json`. Memory, GPU and standby use do not show: the fix is to ask. Cost Optimization Hub rightsizes; this does not. Proved with injected data; not planted in the sandbox |
+| `ALARM_ORPHANED` | A metric alarm in `INSUFFICIENT_DATA` whose dimension names a function, queue, load balancer, state machine, API, table, topic, stream, NAT gateway or EC2 instance (in any namespace, for an `i-…` ID) the readable listing does not hold (Lambda@Edge replica names and cross-account metrics skipped): tier 5, $0.10 a metric a month ($0.30 high resolution) | CloudWatch pricing | Not in Prowler or Cost Optimization Hub. A denied listing means no claim for its dimension. Proved with injected data; not planted in the sandbox |
 | `TAG_MISSING` | Only in a tag scope: a resource linked to the tagged ones (a DLQ, a log group, a volume) that lacks the tag | Tagging for cost allocation and access control | Config `required-tags` checks every resource against a fixed list; this flags only what demonstrably belongs to the scope |
-| `IDLE` | Function: no invocations; queue: nothing sent and empty; service: desired and running 0; cluster: no running service; log group: its function is gone; load balancer: no `ProcessedBytes` and no stack (not `RequestCount`, which skips requests rejected before a target is chosen: the planted `arv-lb-empty`, answering 503 to every request, had none and was first called idle; NLB idle is not proved live); instance: stopped 30 days or more (its volumes are billed); EBS volume: not attached; Elastic IP: not associated; NAT gateway: no `BytesOutToDestination` and no stack; interface endpoint: no `BytesProcessed` (`AWS/PrivateLinkEndpoints`, all four endpoint dimensions) and no stack, priced per Availability Zone (both proved with injected data only). And no edge (trigger, consumer, DLQ, destination, subscription, notification), no stack | — | Compute Optimizer idle covers ECS on Fargate, not Lambda or SQS, and needs access the client may not give |
+| `IDLE` | Function: no invocations; queue: nothing sent and empty; service: desired and running 0; cluster: no running service; log group: its function is gone; load balancer: no `ProcessedBytes` and no stack (not `RequestCount`, which skips requests rejected before a target is chosen: the planted `arv-lb-empty`, answering 503 to every request, had none and was first called idle; NLB idle is not proved live); instance: stopped 30 days or more (its volumes are billed); EBS volume: not attached; Elastic IP: not associated, or on an instance stopped 30 days or more; Classic Load Balancer: no `RequestCount` or `HTTPCode_ELB_5XX` and no stack (injected data and one client account); RDS or Aurora instance: `DatabaseConnections` 0 on each of the last 7 full days (Trusted Advisor "Amazon RDS idle DB instances", `Ti39halfu8`), or stopped (its storage is billed, and RDS starts it again after 7 days), both proved on a real PostgreSQL instance; NAT gateway: no `BytesOutToDestination` and no stack; interface endpoint: no `BytesProcessed` (`AWS/PrivateLinkEndpoints`, all four endpoint dimensions) and no stack, priced per Availability Zone (both proved with injected data only). And no edge (trigger, consumer, DLQ, destination, subscription, notification), no stack | — | Compute Optimizer idle covers ECS on Fargate, not Lambda or SQS, and needs access the client may not give |
 
 ## Why not run Powerpipe or Prowler instead
 
@@ -92,10 +93,23 @@ Four states, each a different conclusion: the topic has **no confirmed subscribe
 
 ## Cost
 
-No rule: the Cost tab shows what AWS already computes, plus one estimate.
+No rule: the Cost tab shows what AWS already computes, plus estimates.
 
 - **Spend by service** in the region for the last three full months, from Cost Explorer `GetCostAndUsage`, only with
   `collect.py --cost`: AWS bills $0.01 per request (one per region), so the owner opts in.
+- **Spend without Cost Explorer**: when Cost Explorer was not read or was denied, the CloudWatch metric `AWS/Billing`
+  `EstimatedCharges` (us-east-1) gives AWS's own running total of each month's charges by service. It needs only
+  CloudWatch read access, covers the whole account and every region, and exists only where billing alerts are on (in an
+  organization, in the payer account). A month is the value on its last day. A billing alarm in an account that does
+  not publish the metric can never fire: the Cost tab names it.
+- **What is here, at list price**: an estimate for callers who may read no billing data. Running instances (on demand),
+  EBS volumes with their provisioned performance, EBS snapshots, load balancers, Elastic IPs, NAT gateways, interface
+  endpoints, RDS databases (PostgreSQL, MySQL, MariaDB and Aurora; other engines without compute, whose price depends on
+  the licence) and their manual snapshots, S3 storage (`BucketSizeBytes`), log storage and ingestion, and alarms. Snapshots are an upper bound:
+  `FullSnapshotSizeInBytes` counts every block, AWS bills only those that changed. It leaves out transfer, requests,
+  Aurora storage, DynamoDB, Lambda, containers, tax and every discount, so it is not a bill. All prices are us-east-1.
+  `ec2-prices.json` and `rds-prices.json` are extracts of the public AWS price files, which need no credentials (the EC2
+  one is about 300 MB): `scripts/prices.py` refreshes them, and the report prints the date.
 - **Savings** from Cost Optimization Hub `ListRecommendations` (free). It aggregates Compute Optimizer rightsizing,
   idle detection and Graviton moves, and covers EC2, EBS and NAT gateways this review does not. An account that never
   enrolled is refused with `AccessDenied`, so the collector first reads `ListEnrollmentStatuses` and the report says
@@ -132,7 +146,7 @@ raised; the sandbox does not plant it.
 JSON log format (Lambda `LoggingConfig`): a function on `Text` may still write JSON through its own logger
 (Powertools), and telling them apart needs reading log events, which may hold personal data. API Gateway (stage
 logging, throttling), DynamoDB beyond provisioned table capacity, Kinesis beyond shard use, NAT gateway and endpoint
-traffic short of none, public IPv4 addresses in use, EBS snapshots and AMIs, Step Functions, EventBridge rules on custom buses and Scheduler schedules (seen only as
-triggers), Connect call recording storage and per-flow logging blocks, EC2, RDS, IAM, KMS,
+traffic short of none, public IPv4 addresses in use beyond Elastic IPs, AMIs, idle attached volumes, Secrets Manager, ECR image storage, EFS, EKS, transit gateway attachments, Step Functions, EventBridge rules on custom buses and Scheduler schedules (seen only as
+triggers), Connect call recording storage and per-flow logging blocks, EC2 beyond stopped and barely used instances, RDS beyond idle and stopped databases (alarms, sizing, backups), other databases and caches (ElastiCache, OpenSearch, Redshift, DocumentDB, Neptune), IAM, KMS,
 cost per resource, S3 reads, and composite alarms (an alarm on a function counted only through a composite alarm is
 not seen). Alarms on a load balancer target group do not count for `ECS_NOT_OBSERVED`.

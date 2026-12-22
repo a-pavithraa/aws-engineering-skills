@@ -205,6 +205,233 @@ class Ec2Test(unittest.TestCase):
         box = next(g for g in report["workloads"] if any(r["name"] == "arv-old-box" for r in g["resources"]))
         self.assertIn("vol-root is attached to arv-old-box", render.connections(box))
 
+    def test_a_volume_costs_its_size_and_the_performance_on_top(self):
+        for volume, monthly in (({"VolumeType": "gp2", "Size": 100, "Iops": 300}, 10.0),
+                                ({"VolumeType": "gp3", "Size": 100, "Iops": 3000, "Throughput": 125}, 8.0),
+                                ({"VolumeType": "gp3", "Size": 100, "Iops": 4000, "Throughput": 225}, 8 + 5 + 4),
+                                ({"VolumeType": "io1", "Size": 100, "Iops": 3000}, 12.5 + 195),
+                                ({"VolumeType": "io2", "Size": 100, "Iops": 3000}, 12.5 + 195),
+                                ({"VolumeType": "io2", "Size": 1000, "Iops": 70000}, 125 + 2080 + 1456 + 191.1)):
+            with self.subTest(volume=volume):
+                self.assertAlmostEqual(monthly, review.volume_cost(volume))
+        data = inject(snapshot("admin"), "ec2", "describe_volumes", [{"Volumes": [
+            {"VolumeId": "vol-fast", "State": "available", "VolumeType": "io2", "Size": 100, "Iops": 3000}]}])
+        [found] = [f for f in review.build(data)["findings"] if f["name"] == "vol-fast"]
+        self.assertEqual(207.5, found["monthly"])
+        self.assertIn("100 GB io2 with 3,000 IOPS, about $207.50 a month", found["detail"])
+
+    def test_an_address_on_a_long_stopped_instance_is_not_in_use(self):
+        data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {"InstanceId": "i-old", "State": {"Name": "stopped"}, "StateTransitionReason": "User initiated (2026-09-01 10:00:00 GMT)"},
+            {"InstanceId": "i-run", "State": {"Name": "running"}, "StateTransitionReason": ""}]}]}])
+        inject(data, "ec2", "describe_addresses", [{"Addresses": [
+            {"AllocationId": "e-1", "PublicIp": "52.14.0.1", "AssociationId": "a-1", "InstanceId": "i-old"},
+            {"AllocationId": "e-2", "PublicIp": "52.14.0.2", "AssociationId": "a-2", "InstanceId": "i-run"}]}])
+        found = {f["name"]: f for f in review.build(data)["findings"] if f["type"] == "address"}
+        self.assertEqual({"52.14.0.1"}, set(found))
+        self.assertIn("attached to i-old, stopped since 2026-09-01; about $3.60", found["52.14.0.1"]["detail"])
+
+    INSTANCE = {"InstanceId": "i-0123456789abcdef0", "InstanceType": "t3.small", "State": {"Name": "running"},
+                "UsageOperation": "RunInstances"}
+
+    def used(self, cpu, network, days=20, data=None):
+        """A snapshot whose one running instance has these daily values, the busiest day last."""
+        data = inject(data or snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [self.INSTANCE]}]}])
+        today = datetime.fromisoformat(data["collected_at"]).date()
+        stamps = [f"{today - timedelta(days=n)}T00:00:00+00:00" for n in range(days, 0, -1)]
+        data["calls"].append({"service": "cloudwatch", "operation": "get_metric_data", "params": {}, "status": "ok", "pages": [
+            {"MetricDataResults": [{"Label": f"AWS/EC2|{metric}|{stat}|{self.INSTANCE['InstanceId']}", "Timestamps": stamps,
+                                    "Values": [1.0] * (days - 1) + [last]}
+                                   for metric, stat, last in (("CPUUtilization", "Average", cpu), ("CPUUtilization", "Maximum", cpu),
+                                                              ("NetworkIn", "Sum", network), ("NetworkOut", "Sum", network))]}]})
+        return data
+
+    def test_low_use_needs_four_quiet_days_in_the_last_fourteen(self):
+        [found] = [f for f in review.build(self.used(9.0, 2e6))["findings"] if f["rule"] == "EC2_LOW_USE"]
+        self.assertEqual((4, 15.18), (found["tier"], found["monthly"]))
+        for name, cpu, network, days, quiet in (("one busy CPU day", 11.0, 2e6, 20, 13), ("one busy network day", 9.0, 3e6, 20, 13),
+                                                ("four days old", 9.0, 2e6, 4, 4), ("three quiet days", 11.0, 2e6, 4, 0)):
+            with self.subTest(name):
+                found = [f for f in review.build(self.used(cpu, network, days))["findings"] if f["rule"] == "EC2_LOW_USE"]
+                self.assertEqual([round(15.184 * quiet / 14, 2)] if quiet else [], [f["monthly"] for f in found])
+
+    def test_low_use_is_not_new_when_the_earlier_snapshot_never_asked(self):
+        earlier = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [self.INSTANCE]}]}])
+        changes = review.build(self.used(9.0, 2e6), previous=review.examine(earlier))["changes"]
+        self.assertNotIn("EC2_LOW_USE", {r["rule"] for r in changes["new"]})
+        self.assertIn("EC2_LOW_USE", {r["rule"] for r in changes["uncompared"]})
+
+    def test_a_classic_load_balancer_without_requests_or_instances(self):
+        def found(instances, **counts):
+            data = inject(snapshot("admin"), "elb", "describe_load_balancers", [{"LoadBalancerDescriptions": [
+                {"LoadBalancerName": "old-elb", "Instances": instances}]}])
+            data["calls"].append({"service": "cloudwatch", "operation": "get_metric_data", "params": {}, "status": "ok", "pages": [
+                {"MetricDataResults": [{"Label": f"AWS/ELB|{metric}|Sum|old-elb", "Timestamps": ["2026-12-01T00:00:00+00:00"],
+                                        "Values": [value]} for metric, value in counts.items()]}]})
+            return [(f["rule"], f["monthly"]) for f in review.build(data)["findings"] if f["name"] == "old-elb"]
+        behind = [{"InstanceId": "i-1"}]
+        self.assertEqual([("IDLE", 18.25)], found(behind))
+        self.assertEqual([], found(behind, RequestCount=5))
+        self.assertEqual([], found(behind, HTTPCode_ELB_5XX=5))  # refused requests are not in RequestCount
+        self.assertEqual([("ELB_NO_TARGETS", 18.25)], found([], HTTPCode_ELB_5XX=5))
+
+    def test_an_alarm_on_a_terminated_instance_is_orphaned_whatever_its_namespace(self):
+        def orphaned(namespace, value):
+            data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [self.INSTANCE]}]}])
+            alarms_call(data)["pages"][0]["MetricAlarms"].append({
+                "AlarmName": "arv-box", "AlarmArn": "arn:aws:cloudwatch:us-west-2:111122223333:alarm:arv-box", "Namespace": namespace,
+                "MetricName": "Heartbeat", "Dimensions": [{"Name": "InstanceId", "Value": value}], "StateValue": "INSUFFICIENT_DATA"})
+            return ("ALARM_ORPHANED", "arv-box") in keys(review.build(data))
+        self.assertTrue(orphaned("Custom/Agent", "i-0a1b2c3d"))
+        self.assertFalse(orphaned("Custom/Agent", self.INSTANCE["InstanceId"]))
+        self.assertFalse(orphaned("AWS/Connect", "11111111-2222-3333-4444-555555555555"))  # a contact center, not an instance
+
+
+class DatabaseTest(unittest.TestCase):
+    DB = {"DBInstanceIdentifier": "arv-db", "DBInstanceArn": "arn:aws:rds:us-west-2:111122223333:db:arv-db", "Engine": "postgres",
+          "DBInstanceClass": "db.t4g.micro", "DBInstanceStatus": "available", "StorageType": "gp3", "AllocatedStorage": 20, "Iops": 3000}
+
+    def report(self, connections=(), snapshots=(), **changes):
+        """connections: the daily maximum, the last value being the day before the snapshot."""
+        data = inject(snapshot("admin"), "rds", "describe_db_instances", [{"DBInstances": [{**self.DB, **changes}]}])
+        inject(data, "rds", "describe_db_snapshots", [{"DBSnapshots": list(snapshots)}])
+        today = datetime.fromisoformat(data["collected_at"]).date()
+        data["calls"].append({"service": "cloudwatch", "operation": "get_metric_data", "params": {}, "status": "ok", "pages": [
+            {"MetricDataResults": [{"Label": "AWS/RDS|DatabaseConnections|Maximum|arv-db", "Values": [float(c) for c in connections],
+                                    "Timestamps": [f"{today - timedelta(days=n)}T00:00:00+00:00" for n in range(len(connections), 0, -1)]}]}]})
+        return review.build(data)
+
+    def idle(self, *args, **changes):
+        return [f for f in self.report(*args, **changes)["findings"] if f["type"] == "database"]
+
+    def test_seven_days_without_a_connection_is_idle(self):
+        [found] = self.idle([3] + [0] * 7)
+        self.assertEqual(("IDLE", 5, 13.98, "Database nobody connects to"), (found["rule"], found["tier"], found["monthly"], found["title"]))
+        self.assertIn("no connection in the last 7 days (last on ", found["detail"])
+        for name, connections in (("used yesterday", [0] * 7 + [1]), ("six days old", [0] * 6), ("no data", [])):
+            with self.subTest(name):
+                self.assertEqual([], self.idle(connections))
+
+    def test_a_stopped_database_bills_only_its_storage(self):
+        [found] = self.idle(DBInstanceStatus="stopped", AutomaticRestartTime="2026-12-20T00:00:00+00:00")
+        self.assertEqual(2.3, found["monthly"])
+        self.assertIn("starts it again after 7 days (2026-12-20)", found["detail"])
+
+    def test_what_a_database_costs(self):
+        for changes, compute, storage in (({}, 11.68, 2.3), ({"MultiAZ": True}, 23.36, 4.6),
+                                          ({"StorageType": "io1", "AllocatedStorage": 100, "Iops": 1000}, 11.68, 112.5),
+                                          ({"Engine": "oracle-ee"}, None, 2.3),
+                                          ({"Engine": "aurora-mysql", "DBInstanceClass": "db.r6g.large", "StorageType": "aurora"}, 189.8, 0.0)):
+            with self.subTest(changes=changes):
+                cost = review.database_cost({**self.DB, **changes})
+                self.assertEqual((compute, storage), (cost[0] and round(cost[0], 2), round(cost[1], 2)))
+
+    def test_snapshots_of_a_deleted_database_are_counted_apart(self):
+        report = self.report(snapshots=[{"DBSnapshotIdentifier": "a", "DBInstanceIdentifier": "arv-db", "AllocatedStorage": 20},
+                                        {"DBSnapshotIdentifier": "b", "DBInstanceIdentifier": "gone", "AllocatedStorage": 100}])
+        rows = {r["label"]: r for r in report["cost"]["estimate"]["rows"]}
+        self.assertEqual((2, 11.4), (rows["Database snapshots"]["count"], rows["Database snapshots"]["usd"]))
+        self.assertIn("1 are of a database that is gone: at most $9.50", rows["Database snapshots"]["note"])
+        self.assertEqual(13.98, rows["RDS databases"]["usd"])
+
+    def test_the_collector_drops_how_to_reach_a_database(self):
+        page = collect.SLIM["rds", "describe_db_instances"]({"Marker": "next", "DBInstances": [
+            {**self.DB, "Endpoint": {"Address": "x"}, "MasterUsername": "admin", "DBName": "orders", "VpcSecurityGroups": []}]})
+        self.assertEqual({"Marker": "next", "DBInstances": [self.DB]}, page)
+
+
+class EstimateTest(unittest.TestCase):
+    def test_list_price_estimate_adds_up_and_says_what_it_leaves_out(self):
+        data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {**Ec2Test.INSTANCE, "BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-1"}}]},
+            {**Ec2Test.INSTANCE, "InstanceId": "i-0123456789abcdef1", "InstanceLifecycle": "spot"}]}]}])
+        gib = 2**30
+        inject(data, "ec2", "describe_volumes", [{"Volumes": [{"VolumeId": "vol-1", "State": "in-use", "VolumeType": "gp3", "Size": 10}]}])
+        inject(data, "ec2", "describe_snapshots", [{"Snapshots": [
+            {"SnapshotId": "snap-1", "VolumeId": "vol-1", "StartTime": "2026-11-30T00:00:00+00:00", "FullSnapshotSizeInBytes": 20 * gib},
+            {"SnapshotId": "snap-2", "VolumeId": "vol-gone", "StartTime": "2020-01-01T00:00:00+00:00", "FullSnapshotSizeInBytes": 40 * gib},
+            {"SnapshotId": "snap-3", "VolumeId": "vol-gone", "StartTime": "2020-01-01T00:00:00+00:00", "FullSnapshotSizeInBytes": 60 * gib}]}])
+        inject(data, "ec2", "describe_images", [{"Images": [{"ImageId": "ami-1", "BlockDeviceMappings": [{"Ebs": {"SnapshotId": "snap-3"}}]}]}])
+        report = review.build(data)
+        found = report["cost"]["estimate"]
+        rows = {r["label"]: r for r in found["rows"]}
+        self.assertEqual((2, 15.18), (rows["EC2 instances running"]["count"], rows["EC2 instances running"]["usd"]))
+        self.assertIn("1 not priced", rows["EC2 instances running"]["note"])
+        self.assertEqual(6.0, rows["EBS snapshots"]["usd"])
+        self.assertIn("1 are over a year old", rows["EBS snapshots"]["note"])
+        self.assertIn("at most $2.00 of it", rows["EBS snapshots"]["note"])
+        self.assertAlmostEqual(found["total"], sum(r["usd"] for r in found["rows"]), places=2)
+        self.assertEqual(["2026-11-30", ""], [i["snapshot"] for i in found["instances"]])
+        page = render.page(report)
+        self.assertIn("not a bill", page)
+        self.assertIn("Running instances", page)
+
+    def test_the_estimate_names_what_it_could_not_read(self):
+        data = inject(snapshot("admin"), "rds", "describe_db_instances", [], status="denied")
+        report = review.build(data)
+        self.assertEqual(["RDS databases"], report["cost"]["estimate"]["unread"])
+        self.assertIn("could not read them: RDS databases.", render.page(report))
+        self.assertIn("Missing, not readable: RDS databases", render.summary(report))
+
+    def test_a_snapshot_from_an_older_collector_claims_no_missing_backup(self):
+        data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {k: v for k, v in Ec2Test.INSTANCE.items() if k != "UsageOperation"}]}]}])
+        [instance] = review.build(data)["cost"]["estimate"]["instances"]
+        self.assertEqual((None, None, None), (instance["snapshot"], instance["cpu"], instance["usd"]))
+
+    def billing(self, series):
+        data = snapshot("client_shaped")
+        data["calls"].append({"service": "cloudwatch", "operation": "list_metrics", "params": {"Namespace": "AWS/Billing"},
+                              "status": "ok", "pages": [{"Metrics": []}]})
+        if series:
+            data["calls"].append({"service": "cloudwatch", "operation": "get_metric_data", "params": {}, "status": "ok", "pages": [
+                {"MetricDataResults": [{"Label": f"AWS/Billing|EstimatedCharges|Maximum|{name}",
+                                        "Timestamps": [f"{day}T00:00:00+00:00" for day in values], "Values": list(values.values())}
+                                       for name, values in series.items()]}]})
+        return data
+
+    def test_the_billing_metric_stands_in_for_cost_explorer(self):
+        # a running total: the first of a month can still hold the month before
+        spend = review.build(self.billing({"Total": {"2026-10-31": 90.0, "2026-11-01": 90.0, "2026-11-30": 70.0},
+                                           "AmazonEC2": {"2026-10-31": 60.0, "2026-11-01": 60.0, "2026-11-30": 50.0},
+                                           "AmazonS3": {"2026-10-31": 30.0, "2026-11-30": 20.0}}))["cost"]["spend"]
+        self.assertEqual(("ok", "cloudwatch", ["2026-10", "2026-11"]), (spend["status"], spend["source"], spend["months"]))
+        self.assertEqual([["AmazonEC2", [60.0, 50.0]], ["AmazonS3", [30.0, 20.0]]], spend["rows"])
+
+    def test_a_billing_alarm_without_the_metric_is_named(self):
+        data = self.billing({})
+        alarms_call(data)["pages"][0]["MetricAlarms"].append({
+            "AlarmName": "spend-limit", "AlarmArn": "arn:aws:cloudwatch:us-east-1:111122223333:alarm:spend-limit",
+            "Namespace": "AWS/Billing", "MetricName": "EstimatedCharges", "Dimensions": [{"Name": "Currency", "Value": "USD"}],
+            "StateValue": "INSUFFICIENT_DATA"})
+        report = review.build(data)
+        self.assertEqual(["spend-limit"], report["cost"]["silent_billing_alarms"])
+        self.assertIn("<b>spend-limit</b> cannot warn anyone", render.page(report))
+
+    def test_the_database_price_extract_keeps_one_zone_and_known_engines(self):
+        import prices
+        head = "TermType,PricePerUnit,Unit,Instance Type,Database Engine,Deployment Option,usageType"
+        rows = ["OnDemand,0.016,Hrs,db.t4g.micro,PostgreSQL,Single-AZ,InstanceUsage:db.t4g.micro",
+                "OnDemand,0.032,Hrs,db.t4g.micro,PostgreSQL,Multi-AZ,Multi-AZUsage:db.t4g.micro",
+                "OnDemand,9,Hrs,db.t3.small,Oracle,Single-AZ,InstanceUsage:db.t3.small",
+                "OnDemand,9,Hrs,db.r6g.large,Aurora MySQL,Single-AZ,InstanceUsageIOOptimized:db.r6g.large"]
+        found = prices.extract([line + "\n" for line in ['"OfferCode","AmazonRDS"', head, *rows]], prices.rds, prices.ENGINES.values())
+        self.assertEqual({"postgres": {"db.t4g.micro": 0.016}}, {engine: types for engine, types in found["hourly"].items() if types})
+
+    def test_the_price_extract_keeps_plain_on_demand_rows(self):
+        import prices
+        head = "TermType,PricePerUnit,Unit,Instance Type,Tenancy,usageType,operation,CapacityStatus,MarketOption"
+        rows = ["OnDemand,0.0208,Hrs,t3.small,Shared,BoxUsage:t3.small,RunInstances,Used,OnDemand",
+                "OnDemand,0.0392,Hrs,t3.small,Shared,BoxUsage:t3.small,RunInstances:0002,Used,OnDemand",
+                "OnDemand,9,Hrs,t3.small,Dedicated,DedicatedUsage:t3.small,RunInstances,Used,OnDemand",
+                "Reserved,9,Hrs,t3.small,Shared,BoxUsage:t3.small,RunInstances,Used,OnDemand",
+                "OnDemand,9,Hrs,t3.small,Shared,BoxUsage:t3.small,RunInstances:0004,Used,OnDemand"]
+        found = prices.extract([line + "\n" for line in ['"Publication Date","2026-12-22T00:01:54Z"', '"OfferCode","AmazonEC2"', head, *rows]],
+                               prices.ec2, prices.OPERATIONS)
+        self.assertEqual("2026-12-22", found["read"])
+        self.assertEqual({"RunInstances": {"t3.small": 0.0208}, "RunInstances:0002": {"t3.small": 0.0392}},
+                         {operation: types for operation, types in found["hourly"].items() if types})
+
 
     def test_idle_says_what_is_unused_and_what_it_costs(self):
         data = snapshot("admin")
@@ -214,7 +441,7 @@ class Ec2Test(unittest.TestCase):
              "StateTransitionReason": "User initiated (2026-09-01 10:00:00 GMT)"}]}]}])
         report = review.build(data)
         idle = {f["name"]: f for f in report["findings"] if f["rule"] == "IDLE"}
-        self.assertEqual("Elastic IP not attached to anything", idle["52.14.0.9"]["title"])
+        self.assertEqual("Elastic IP not in use", idle["52.14.0.9"]["title"])
         self.assertEqual(("Instance stopped 30 days or more", "stopped 2026-09-01"),
                          (idle["arv-old-box"]["title"], idle["arv-old-box"]["since"]))
         self.assertEqual("$3.60 a month", render.last_failure(idle["52.14.0.9"], report["collected_at"][:10]))
@@ -514,6 +741,7 @@ class ScopeTest(unittest.TestCase):
 
     def test_denied_calls_become_the_access_to_ask_for(self):
         self.assertEqual("elasticloadbalancing:DescribeTargetHealth", review.iam_action("elbv2", "describe_target_health"))
+        self.assertEqual("rds:DescribeDBInstances", review.iam_action("rds", "describe_db_instances"))
         self.assertEqual("tag:GetResources", review.iam_action("resourcegroupstaggingapi", "get_resources"))
         self.assertEqual("apigateway:GET", review.iam_action("apigatewayv2", "get_apis"))
         policy = render.access_policy(review.build(snapshot("client_shaped")))
@@ -2247,6 +2475,13 @@ class CollectTest(unittest.TestCase):
         c.clients["lambda"] = client
         return c
 
+    def test_times_are_written_in_utc_whatever_the_computer_s_zone(self):
+        midnight = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        for hours in (-8, 0, 5.5):
+            with self.subTest(hours=hours):
+                local = midnight.astimezone(timezone(timedelta(hours=hours)))
+                self.assertEqual("2026-12-01 00:00:00+00:00", collect.in_utc(local))
+
     def test_denied_call_is_recorded_not_raised(self):
         record = self.collector(FakeClient(error="AccessDeniedException")).call("lambda", "get_policy", FunctionName="f")
         self.assertEqual((record["status"], record["code"], record["pages"]), ("denied", "AccessDeniedException", []))
@@ -2284,6 +2519,22 @@ class CollectTest(unittest.TestCase):
         self.assertEqual([{"Name": "ApiName", "Value": "shop"}, {"Name": "Stage", "Value": "prod"}], wanted["shop/prod"])
         self.assertEqual(["Endpoint Type", "Service Name", "VPC Endpoint Id", "VPC Id"], [d["Name"] for d in wanted["vpce-1"]])
         self.assertEqual("Interface", wanted["vpce-1"][0]["Value"])
+
+    def test_the_billing_metric_is_read_in_us_east_1_without_member_accounts(self):
+        asked = []
+        currency = {"Name": "Currency", "Value": "USD"}
+        c = self.collector(None)
+
+        def call(service, operation, home=None, **params):
+            asked.append((operation, home, params))
+            return {"pages": [{"Metrics": [{"Dimensions": [currency]},
+                                           {"Dimensions": [{"Name": "ServiceName", "Value": "AmazonEC2"}, currency]},
+                                           {"Dimensions": [{"Name": "LinkedAccount", "Value": "1"}, currency]}]}]}
+        c.call = call
+        c.billing_metric("s", "e")
+        self.assertEqual([("list_metrics", "us-east-1"), ("get_metric_data", "us-east-1")], [a[:2] for a in asked])
+        self.assertEqual(["AWS/Billing|EstimatedCharges|Maximum|AmazonEC2", "AWS/Billing|EstimatedCharges|Maximum|Total"],
+                         [q["Label"] for q in asked[1][2]["MetricDataQueries"]])
 
     def test_a_multi_region_trail_is_asked_in_its_home_region(self):
         asked = []
