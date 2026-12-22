@@ -43,6 +43,7 @@ ACTIONS = {
     "STREAM_NO_FAILURE_HANDLING": "Stop failing records from blocking streams",
     "EVENTS_NOT_OBSERVED": "Add a delivery-failure alarm to EventBridge rules",
     "CONNECT_NOT_OBSERVED": "Add an alarm to the contact center",
+    "LINK_BROKEN": "Repair or remove links to deleted resources",
     "EVENTS_TARGET_NO_DLQ": "Give EventBridge targets a dead-letter queue",
     "CONNECT_FLOW_LOGS": "Turn on contact flow logs",
     "LAMBDA_THROTTLES": "Give throttled functions room",
@@ -66,6 +67,7 @@ ACTIONS = {
     "APIGW_CACHE_UNUSED": "Turn off API caches nothing hits",
     "DDB_CAPACITY_UNUSED": "Cut table capacity nobody uses",
     "KINESIS_SHARDS_UNUSED": "Cut stream shards nobody uses",
+    "EC2_LOW_USE": "Ask what barely used instances are for",
     "CLOUDTRAIL_DUPLICATE": "Stop paying for a second copy of management events",
     "S3_LIFECYCLE_GAPS": "Expire old versions and unfinished uploads",
     "LAMBDA_TRACING": "Turn on tracing",
@@ -78,7 +80,7 @@ TYPE_NAMES = {"function": "function", "queue": "queue", "topic": "topic", "log_g
               "instance": "EC2 instance", "volume": "EBS volume", "address": "Elastic IP", "event_rule": "EventBridge rule",
               "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API", "table": "DynamoDB table",
               "stream": "Kinesis stream", "nat_gateway": "NAT gateway", "vpc_endpoint": "interface endpoint", "trail": "trail",
-              "alarm": "alarm"}
+              "alarm": "alarm", "schedule": "schedule", "classic_lb": "Classic Load Balancer", "database": "database"}
 PAGE = {"resources": 8, "workloads": 10, "findings": 25, "table": 15}  # items per page in the browser
 ALONE = "Not connected to anything"  # review.STANDALONE
 # edge kind -> (label on the arrow, verb in the sentence below the drawing)
@@ -1324,9 +1326,10 @@ def not_read(report):
     security_text = (f"Prowler {security['version']}, scanned {security['scanned']}: "
                      f"{plural(len(security['findings']), 'failed check')}." if security["status"] == "ok" else
                      "No scan imported, so nothing here says the account is secure.")
-    spend_text = ("Read from Cost Explorer." if spend["status"] == "ok" else
-                  "Not read. Spend by service needs --cost." if spend["status"] == "not collected" else
-                  f"Cost Explorer {spend['status']}.")
+    spend_text = ("Read from CloudWatch's billing metric, for the whole account." if spend.get("source") == "cloudwatch" else
+                  "Read from Cost Explorer." if spend["status"] == "ok" else
+                  "Not read. Spend by service needs --cost; the Cost tab estimates it from list prices." if spend["status"] == "not collected" else
+                  f"Cost Explorer {spend['status']}; the Cost tab estimates it from list prices.")
     denied = len(report["coverage"])
     blind_text = (f"{plural(denied, 'kind of call', 'kinds of call')} denied; each hides something." if denied else
                   "Every call this review makes was allowed.")
@@ -1798,6 +1801,8 @@ UNUSED = {("IDLE", "volume"): "Unattached EBS volumes", ("IDLE", "address"): "Un
           ("IDLE", "instance"): "Instances stopped 30 days or more", ("IDLE", "load_balancer"): "Idle load balancers",
           ("IDLE", "function"): "Idle functions with provisioned concurrency",
           ("ELB_NO_TARGETS", "load_balancer"): "Load balancers with nothing behind them",
+          ("ELB_NO_TARGETS", "classic_lb"): "Classic Load Balancers with nothing behind them",
+          ("IDLE", "database"): "Databases nobody connects to", ("IDLE", "classic_lb"): "Idle Classic Load Balancers", ("EC2_LOW_USE", "instance"): "Running instances barely used",
           ("LAMBDA_PC_UNUSED", "function"): "Provisioned concurrency mostly unused",
           ("IDLE", "nat_gateway"): "Idle NAT gateways", ("IDLE", "vpc_endpoint"): "Idle interface endpoints",
           ("ALARM_ORPHANED", "alarm"): "Alarms on resources that are gone",
@@ -1838,6 +1843,41 @@ def unused_groups(priced):
     return "".join(out)
 
 
+NOT_ESTIMATED = ("Not in it: data transfer, requests, Aurora storage, DynamoDB, Lambda, containers, backups and other services; "
+                 "tax; and what lowers a bill: Reserved Instances, Savings Plans, credits.")
+
+
+def estimate_html(estimate):
+    if not estimate["rows"]:
+        return '<p class="none">Nothing this review can price was read.</p>'
+    rows = "".join(f'<tr><td>{esc(r["label"])}</td><td class="num">{r["count"]:,}</td><td>{esc(r["note"])}</td>'
+                   f'<td class="num">{money(r["usd"])}</td></tr>' for r in estimate["rows"])
+    out = (f'<p class="lead">About {money(estimate["total"])} a month: an estimate from list prices ({esc(estimate["region"])}, instance '
+           f'prices read {esc(estimate["read"])}), not a bill. It includes what looks unused below. '
+           + (f'<b>Missing, because this review could not read them: {esc(", ".join(estimate["unread"]))}.</b> ' if estimate["unread"] else "")
+           + f'{NOT_ESTIMATED}</p>'
+           f'<table><thead><tr><th>What</th><th class="num">How many</th><th>Counted as</th><th class="num">A month</th></tr></thead>'
+           f'<tbody>{rows}</tbody></table>')
+    if estimate["instances"]:
+        def known(value, shown):
+            return "unknown" if value is None else esc(shown(value))
+
+        def percent(value):
+            return f"{value} %"
+        rows = "".join(
+            f'<tr><td class="name">{esc(i["name"])}<div class="why">{esc(i["id"])}</div></td><td>{esc(i["type"])}</td>'
+            f'<td class="num">{known(i["usd"], money)}</td>'
+            f'<td class="num">{known(i["cpu"], percent)}</td><td class="num">{known(i["peak"], percent)}</td>'
+            f'<td>{known(i["alarm"], lambda reaches: "yes" if reaches else "none")}</td>'
+            f'<td>{known(i["snapshot"], lambda day: day or "none")}</td></tr>' for i in estimate["instances"])
+        out += (f'<h2>Running instances</h2><p class="lead">Low CPU is a question for the owner, not proof an instance is unused: '
+                'memory, GPU and standby use do not show here. An alarm counts when it names the instance and reaches someone; '
+                'backups made without EBS snapshots do not show.</p><table><thead><tr><th>Instance</th><th>Type</th>'
+                '<th class="num">A month</th><th class="num">Average CPU</th><th class="num">Peak CPU</th><th>Alarm</th>'
+                f'<th>Last EBS snapshot</th></tr></thead><tbody{paged(PAGE["table"], len(estimate["instances"]))}>{rows}</tbody></table>')
+    return out
+
+
 def cost_panel(cost, report):
     spend, hub, logs = cost["spend"], cost["hub"], cost["logs"]
     if spend["status"] == "ok" and spend["rows"]:
@@ -1847,7 +1887,9 @@ def cost_panel(cost, report):
         totals = [round(sum(values[i] for _, values in spend["rows"]), 2) for i in range(len(spend["months"]))]
         spend_html = (f'<table><thead><tr><th>Service</th>{months}</tr></thead><tbody>{rows}</tbody><tfoot><tr><th>Total</th>'
                       + "".join(f'<th class="num">{money(v, spend["unit"])}</th>' for v in totals) + '</tr></tfoot></table>'
-                      + ('<p class="small">Cost Explorer, unblended, credits and refunds left out'
+                      + ('<p class="small">The whole account, every region: AWS\'s own running estimate for each month, from CloudWatch. '
+                         f'The last month is not over. <code>{esc(spend["repro"])}</code></p>' if spend["source"] == "cloudwatch" else
+                         '<p class="small">Cost Explorer, unblended, credits and refunds left out'
                          + ('; the last month is still an estimate' if spend["estimated"] else '')
                          + f'. <code>{esc(spend["repro"])}</code></p>'))
     else:
@@ -1856,6 +1898,12 @@ def cost_panel(cost, report):
             "not collected": '<p class="none">Not read. Collect with <code>--cost</code> to see spend by service; AWS bills '
                              'Cost Explorer at $0.01 a request, one per region.</p>',
         }.get(spend["status"], f'<p class="none">Cost Explorer {esc(spend["status"])}: spend unknown. See Can\'t see.</p>')
+        spend_html += ('<p class="small">Without Cost Explorer, CloudWatch can show the account\'s charges by service, free, once '
+                       'billing alerts are on. That is a setting in Billing preferences (of the payer account, in an organization) '
+                       'and the owner\'s decision. Until then, use the estimate below.</p>')
+    if cost["silent_billing_alarms"]:
+        spend_html += (f'<p><b>{esc(", ".join(cost["silent_billing_alarms"]))}</b> cannot warn anyone: the account publishes no '
+                       'billing metric for it to watch.</p>')
     if hub["status"] == "ok" and hub["recommendations"]:
         rows = "".join(f'<tr><td class="name">{esc(r["resource"])}<div class="why">{esc(r["type"])}</div></td>'
                        f'<td>{esc(r["action"])}<div class="why">{esc(r["current"])}{" → " + esc(r["recommended"]) if r["recommended"] else ""}</div></td>'
@@ -1890,13 +1938,14 @@ def cost_panel(cost, report):
     split = "; ".join(f'{plural(n, WASTE[rule])} in <a href="#a-{esc(anchor(rule))}">{esc(ACTIONS[rule])}</a>'
                       for rule, n in by_rule.items() if n)
     return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">
-<h2>Spend in this region</h2>{spend_html}
+<h2>{"Spend in this account" if spend["source"] == "cloudwatch" else "Spend in this region"}</h2>{spend_html}
+<h2>What is here, at list price</h2>{estimate_html(cost["estimate"])}
 <h2>Savings AWS recommends</h2>{hub_html}
 <h2>Log storage</h2>{logs_html}
 <h2>Paid for, maybe unused</h2>{unused_html}<p class="lead">{f'{idle} idle or empty: {split}.' if idle else "No idle resource found."}
 Reviewed here: idle functions, queues, services, load balancers, NAT gateways and interface endpoints; unused provisioned
 concurrency, table capacity and stream shards; API caches nothing hits; alarms on deleted resources; instances stopped for
-30 days or more, unattached EBS volumes and unused Elastic IPs. Instance and database rightsizing: Cost Optimization
+30 days or more or barely used, databases nobody connects to, unattached EBS volumes and Elastic IPs not in use. Instance and database rightsizing: Cost Optimization
 Hub.</p></section>"""
 
 
@@ -2308,6 +2357,14 @@ def summary(report, html_path=""):
         total = round(sum(values[-1] for _, values in cost["spend"]["rows"]), 2)
         out.append(f"- Spend in {last}: {money(total, cost['spend']['unit'])}"
                    + (" (still an estimate)" if cost["spend"]["estimated"] else ""))
+        if cost["spend"]["source"] == "cloudwatch":
+            out[-1] += ", the whole account, from CloudWatch's billing metric"
+    if cost["estimate"]["rows"]:
+        out.append(f"- At list price, what is here: about {money(cost['estimate']['total'])} a month, not a bill (no transfer, "
+                   "usage or discounts): " + ", ".join(f"{r['label']} {money(r['usd'])}" for r in cost["estimate"]["rows"])
+                   + (f". Missing, not readable: {', '.join(cost['estimate']['unread'])}" if cost["estimate"]["unread"] else ""))
+    if cost["silent_billing_alarms"]:
+        out.append(f"- Billing alarms that cannot fire, because the account publishes no billing metric: {', '.join(cost['silent_billing_alarms'])}")
     out.append(f"- Cost Optimization Hub: {cost['hub']['status']}"
                + (f", about {money(cost['hub']['savings'])} a month in {plural(len(cost['hub']['recommendations']), 'recommendation')}"
                   if cost["hub"]["status"] == "ok" else ""))

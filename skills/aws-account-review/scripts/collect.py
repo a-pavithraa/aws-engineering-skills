@@ -39,7 +39,7 @@ ABSENT = {"ResourceNotFoundException", "NoSuchLifecycleConfiguration", "NoSuchTa
           "InvalidAccessException"}
 CREATE_EVENTS = ("CreateFunction20150331", "CreateQueue", "CreateBucket", "CreateCluster", "CreateService",
                  "CreateLogGroup", "CreateTopic", "RunInstances", "CreateLoadBalancer", "CreateVolume", "AllocateAddress",
-                 "CreateStateMachine", "CreateRestApi", "CreateApi")
+                 "CreateStateMachine", "CreateRestApi", "CreateApi", "CreateDBInstance")
 # Called to learn what the caller cannot see (review.py names the consequence of each denial);
 # stacks, when readable, also give exact stack membership.
 PROBE_ONLY = (("cloudformation", "describe_stacks", {}), ("apigateway", "get_rest_apis", {}),
@@ -50,6 +50,9 @@ LAMBDA_METRICS = (("Invocations", "Sum"), ("Errors", "Sum"), ("Throttles", "Sum"
 SQS_METRICS = (("NumberOfMessagesSent", "Sum"), ("ApproximateAgeOfOldestMessage", "Maximum"))
 # ProcessedBytes, not RequestCount: RequestCount skips requests rejected before a target is chosen (no healthy target)
 LB_METRICS = {"application": ("AWS/ApplicationELB", "ProcessedBytes"), "network": ("AWS/NetworkELB", "ProcessedBytes")}
+# a Classic Load Balancer has no ProcessedBytes; its own 5xx are the requests RequestCount skips
+CLASSIC_LB_METRICS = ("RequestCount", "HTTPCode_ELB_5XX")
+INSTANCE_METRICS = (("CPUUtilization", "Average"), ("CPUUtilization", "Maximum"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum"))
 EVENTS_METRICS = (("Invocations", "Sum"), ("FailedInvocations", "Sum"))
 STATES_METRICS = (("ExecutionsStarted", "Sum"), ("ExecutionsFailed", "Sum"), ("ExecutionsTimedOut", "Sum"))
 # (label, CloudWatch name): HTTP APIs call it 5xx, REST APIs 5XXError; one label lets one rule read both
@@ -91,6 +94,12 @@ def clean(response):
     return {k: v for k, v in (response or {}).items() if k != "ResponseMetadata"}
 
 
+def in_utc(value):
+    """boto3 gives times in the zone of the computer it runs on. CloudWatch days are UTC, and review.py reads the day off
+    the text: west of UTC every daily value would move to the day before."""
+    return str(value.astimezone(timezone.utc) if isinstance(value, datetime) else value)
+
+
 def slim_task_definition(page):
     """Container names and log drivers only: environment variables and commands may hold secrets."""
     definition = page.get("taskDefinition", {})
@@ -102,14 +111,30 @@ def slim_task_definition(page):
 
 
 def slim_instances(page):
-    """What the review uses: state, since when, disks, tags. Not user data, IPs or network details."""
-    keep = ("InstanceId", "InstanceType", "State", "StateTransitionReason", "LaunchTime", "Tags", "BlockDeviceMappings")
+    """What the review uses: state, since when, disks, tags, what it is billed as. Not user data, IPs or network details."""
+    keep = ("InstanceId", "InstanceType", "State", "StateTransitionReason", "LaunchTime", "Tags", "BlockDeviceMappings",
+            "UsageOperation", "InstanceLifecycle")
     return {"Reservations": [{"Instances": [{k: i[k] for k in keep if k in i} for r in page.get("Reservations", [])
                                             for i in r.get("Instances", [])]}],
             **({"NextToken": page["NextToken"]} if page.get("NextToken") else {})}
 
 
-SLIM = {("ecs", "describe_task_definition"): slim_task_definition, ("ec2", "describe_instances"): slim_instances}
+def slim_list(key, keep, token="NextToken"):
+    return lambda page: {key: [{k: item[k] for k in keep if k in item} for item in page.get(key, [])],
+                         **({token: page[token]} if page.get(token) else {})}
+
+
+SLIM = {("ecs", "describe_task_definition"): slim_task_definition, ("ec2", "describe_instances"): slim_instances,
+        ("ec2", "describe_snapshots"): slim_list("Snapshots", ("SnapshotId", "VolumeId", "StartTime", "VolumeSize",
+                                                                "FullSnapshotSizeInBytes", "StorageTier")),
+        ("ec2", "describe_images"): slim_list("Images", ("ImageId", "BlockDeviceMappings")),
+        # not the endpoint, user name, database name or network
+        ("rds", "describe_db_instances"): slim_list("DBInstances", (
+            "DBInstanceIdentifier", "DBInstanceArn", "DBInstanceClass", "DBInstanceStatus", "Engine", "InstanceCreateTime", "MultiAZ",
+            "StorageType", "AllocatedStorage", "Iops", "DBClusterIdentifier", "ReadReplicaSourceDBInstanceIdentifier",
+            "AutomaticRestartTime", "TagList"), "Marker"),
+        ("rds", "describe_db_snapshots"): slim_list("DBSnapshots", (
+            "DBSnapshotIdentifier", "DBInstanceIdentifier", "SnapshotCreateTime", "SnapshotType", "AllocatedStorage"), "Marker")}
 
 
 class Collector:
@@ -194,7 +219,7 @@ class Collector:
         aliases = sorted((r["params"]["FunctionName"], c["FunctionArn"].rsplit(":", 1)[-1])
                          for r in provisioned for c in self.items(r, "ProvisionedConcurrencyConfigs"))
 
-        urls = sorted(self.items(self.call("sqs", "list_queues"), "QueueUrls"))
+        urls = sorted(self.items(self.call("sqs", "list_queues", MaxResults=1000), "QueueUrls"))
         queues = self.each(lambda u: self.call("sqs", "get_queue_attributes", QueueUrl=u, AttributeNames=["All"]), urls)
         queue_names = sorted(u.rsplit("/", 1)[-1] for u in urls)
 
@@ -243,6 +268,12 @@ class Collector:
         for operation in ("describe_instances", "describe_volumes", "describe_addresses", "describe_nat_gateways",
                           "describe_vpc_endpoints"):
             self.call("ec2", operation)
+        self.call("ec2", "describe_snapshots", OwnerIds=["self"])
+        self.call("ec2", "describe_images", Owners=["self"])
+        self.call("elb", "describe_load_balancers")
+        self.call("rds", "describe_db_instances")
+        self.call("rds", "describe_db_snapshots", SnapshotType="manual")
+        self.call("cloudwatch", "list_metrics", Namespace="AWS/S3", MetricName="BucketSizeBytes")
         streams = sorted(s["StreamName"] for s in self.items(self.call("kinesis", "list_streams"), "StreamSummaries")
                          if s.get("StreamModeDetails", {}).get("StreamMode") != "ON_DEMAND")
         self.each(lambda s: self.call("kinesis", "describe_stream_summary", StreamName=s), streams)
@@ -259,6 +290,7 @@ class Collector:
         apis += [("http", a["ApiId"], a["Name"]) for a in self.items(self.find("apigatewayv2", "get_apis"), "Items")
                  if a.get("ProtocolType") == "HTTP"]
         self.metrics(names, queue_names, aliases, balancers, topics, start, end, rules, instances, machines, apis, streamed)
+        self.billing_metric(start, end)
         return identity, queues
 
     def waste_metrics(self):
@@ -282,7 +314,40 @@ class Collector:
                     [{"Name": name, "Value": e[key]} for name, key in ENDPOINT_DIMENSIONS])
                    for e in self.items(self.find("ec2", "describe_vpc_endpoints"), "VpcEndpoints")
                    if e.get("VpcEndpointType") == "Interface" and e.get("State", "").lower() == "available"]
-        return sorted(wanted, key=lambda w: (w[0], w[1], w[3]))
+        wanted += [("AWS/ELB", metric, "Sum", b["LoadBalancerName"], [{"Name": "LoadBalancerName", "Value": b["LoadBalancerName"]}])
+                   for b in self.items(self.find("elb", "describe_load_balancers"), "LoadBalancerDescriptions")
+                   for metric in CLASSIC_LB_METRICS]
+        wanted += [("AWS/EC2", metric, stat, i["InstanceId"], [{"Name": "InstanceId", "Value": i["InstanceId"]}])
+                   for r in self.items(self.find("ec2", "describe_instances"), "Reservations") for i in r["Instances"]
+                   if i.get("State", {}).get("Name") == "running" for metric, stat in INSTANCE_METRICS]
+        wanted += [("AWS/RDS", "DatabaseConnections", "Maximum", d["DBInstanceIdentifier"],
+                    [{"Name": "DBInstanceIdentifier", "Value": d["DBInstanceIdentifier"]}])
+                   for d in self.items(self.find("rds", "describe_db_instances"), "DBInstances")]
+        sizes = [m for c in self.calls if c["operation"] == "list_metrics" and c["params"]["Namespace"] == "AWS/S3"
+                 for m in self.items(c, "Metrics")]
+        wanted += [("AWS/S3", "BucketSizeBytes", "Average", "/".join(d["Value"] for d in sorted(m["Dimensions"], key=lambda d: d["Name"])),
+                    m["Dimensions"]) for m in sizes]
+        if self.items(self.find("logs", "describe_log_groups"), "logGroups"):
+            wanted.append(("AWS/Logs", "IncomingBytes", "Sum", "all", []))  # no dimension: every log group in the region
+        return sorted(wanted, key=lambda w: (w[0], w[1], w[2], w[3]))
+
+    def billing_metric(self, start, end):
+        """AWS's own estimate of the month's charges, for a caller who may not read Cost Explorer. It needs only CloudWatch
+        read access, covers the whole account, and exists only where billing alerts were turned on."""
+        home = GLOBAL["ce"]
+        listed = self.call("cloudwatch", "list_metrics", home=home, Namespace="AWS/Billing", MetricName="EstimatedCharges")
+        charges = []
+        for metric in self.items(listed, "Metrics"):
+            dimensions = {d["Name"]: d["Value"] for d in metric["Dimensions"]}
+            if "LinkedAccount" not in dimensions:  # a payer account repeats its total once per member
+                charges.append((dimensions.get("ServiceName", "Total"), metric["Dimensions"]))
+        queries = [{"Id": f"b{i}", "Label": f"AWS/Billing|EstimatedCharges|Maximum|{name}", "ReturnData": True,
+                    "MetricStat": {"Metric": {"Namespace": "AWS/Billing", "MetricName": "EstimatedCharges", "Dimensions": dimensions},
+                                   "Period": 86400, "Stat": "Maximum"}}
+                   for i, (name, dimensions) in enumerate(sorted(charges, key=lambda c: c[0]))]
+        if queries:
+            self.call("cloudwatch", "get_metric_data", home=home, MetricDataQueries=queries[:500], StartTime=start, EndTime=end,
+                      ScanBy="TimestampAscending")
 
     def find(self, service, operation):
         return next((c for c in self.calls if (c["service"], c["operation"]) == (service, operation)), {"pages": []})
@@ -321,6 +386,7 @@ class Collector:
         wanted += [("AWS/Connect", "ContactFlowFatalErrors", "Sum", instance, metric["Dimensions"])
                    for instance in instances
                    for metric in sorted((m for c in self.calls if c["operation"] == "list_metrics"
+                                         and c["params"]["Namespace"] == "AWS/Connect"
                                          and c["params"]["Dimensions"][0]["Value"] == instance
                                          for m in self.items(c, "Metrics")), key=lambda m: json.dumps(m, sort_keys=True))]
         wanted += [("AWS/Lambda", "ProvisionedConcurrencyUtilization", "Maximum", f"{fn}:{qualifier}",
@@ -364,7 +430,8 @@ def list_regions(session):
               ("endpoints", "ec2", "describe_vpc_endpoints",
                {"MaxResults": 50, "Filters": [{"Name": "vpc-endpoint-type", "Values": ["Interface"]}]}, "VpcEndpoints"),
               ("dynamodb", "dynamodb", "list_tables", {"Limit": 50}, "TableNames"),
-              ("kinesis", "kinesis", "list_streams", {"Limit": 50}, "StreamNames"))
+              ("kinesis", "kinesis", "list_streams", {"Limit": 50}, "StreamNames"),
+              ("rds", "rds", "describe_db_instances", {"MaxRecords": 50}, "DBInstances"))
     columns = [column for column, *_ in probes]
 
     # clients are made here, not in the threads: a boto3 session is not thread-safe
@@ -440,7 +507,7 @@ def main(argv=None):
                     "window_days": WINDOW_DAYS, "caller": identity["pages"][0]["Arn"],
                     "tools": {"boto3": boto3.__version__, "botocore": botocore.__version__}, "calls": calls}
         path = args.out / f"snapshot-{account}-{region}-{now.strftime('%Y%m%dT%H%MZ')}.json"
-        path.write_text(json.dumps(snapshot, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(snapshot, indent=1, sort_keys=True, default=in_utc) + "\n", encoding="utf-8")
         counts = {}
         for call in calls:
             counts[call["status"]] = counts.get(call["status"], 0) + 1

@@ -47,6 +47,8 @@ import render  # noqa: E402
 
 RUNTIMES = json.loads((HERE.parent / "references" / "lambda-runtimes.json").read_text(encoding="utf-8"))
 # Only close fits: a rule whose check matches the practice, not one in the same area (see the research note it names)
+EC2_PRICES = json.loads((HERE.parent / "references" / "ec2-prices.json").read_text(encoding="utf-8"))  # scripts/prices.py
+RDS_PRICES = json.loads((HERE.parent / "references" / "rds-prices.json").read_text(encoding="utf-8"))
 WELL_ARCHITECTED = json.loads((HERE.parent / "references" / "well-architected.json").read_text(encoding="utf-8"))
 RECENT_DAYS = 30
 ERROR_RATE = 0.10          # Trusted Advisor "high error rates": more than 10 % on a day
@@ -60,7 +62,27 @@ SILENT_DAYS = 7            # an alarm without data this long while its function 
 LOG_PRICE_GB_MONTH = 0.03
 # shortcut: us-east-1 prices for the estimates below; other regions differ a little. Price List API if exactness matters.
 EBS_PRICE_GB_MONTH = {"gp3": 0.08, "gp2": 0.10, "io1": 0.125, "io2": 0.125, "st1": 0.045, "sc1": 0.015, "standard": 0.05}
+# Provisioned IOPS, (up to, price a month) per tier of one volume; gp3 includes 3,000 IOPS and 125 MiB/s
+IOPS_PRICE_MONTH = {"io1": ((float("inf"), 0.065),), "io2": ((32000, 0.065), (64000, 0.0455), (float("inf"), 0.03185))}
+GP3_INCLUDED, GP3_IOPS_PRICE_MONTH, GP3_MIBPS_PRICE_MONTH = (3000, 125), 0.005, 0.04
+EBS_SNAPSHOT_PRICE_GB_MONTH = {"standard": 0.05, "archive": 0.0125}
+SNAPSHOT_OLD_DAYS = 365
+# RDS, one zone. shortcut: gp3 performance above the included amount is left out: what is included depends on engine and size.
+RDS_STORAGE_PRICE_GB_MONTH = {"gp2": 0.115, "gp3": 0.115, "io1": 0.125, "io2": 0.125, "standard": 0.10}
+RDS_IOPS_PRICE_MONTH, RDS_SNAPSHOT_PRICE_GB_MONTH = {"io1": 0.10, "io2": 0.10}, 0.095
+DATABASE_IDLE_DAYS = 7  # Trusted Advisor 'Amazon RDS idle DB instances'
+LOG_INGEST_PRICE_GB = 0.50
+S3_PRICE_GB_MONTH = {  # by CloudWatch StorageType; the first 50 TB tier
+    "StandardStorage": 0.023, "StandardIAStorage": 0.0125, "StandardIASizeOverhead": 0.0125, "OneZoneIAStorage": 0.01,
+    "OneZoneIASizeOverhead": 0.01, "ReducedRedundancyStorage": 0.024, "GlacierInstantRetrievalStorage": 0.004,
+    "GlacierInstantRetrievalSizeOverhead": 0.004, "GlacierStorage": 0.0036, "GlacierObjectOverhead": 0.0036,
+    "GlacierS3ObjectOverhead": 0.023, "GlacierStagingStorage": 0.021, "DeepArchiveStorage": 0.00099,
+    "DeepArchiveObjectOverhead": 0.00099, "DeepArchiveS3ObjectOverhead": 0.023, "DeepArchiveStagingStorage": 0.021,
+    "IntelligentTieringFAStorage": 0.023, "IntelligentTieringIAStorage": 0.0125, "IntelligentTieringAIAStorage": 0.004,
+    "IntelligentTieringAAStorage": 0.0036, "IntelligentTieringDAAStorage": 0.00099}
 EIP_PRICE_MONTH = 3.60           # $0.005 an hour for a public IPv4 address
+GATEWAY_LB_PRICE_MONTH = 9.13    # $0.0125 an hour
+CLASSIC_LB_PRICE_MONTH = 18.25   # $0.025 an hour, before data
 LB_PRICE_MONTH = 16.43           # an ALB or NLB hour, before capacity units
 PC_PRICE_GB_SECOND = {"x86_64": 0.0000041667, "arm64": 0.0000033334}
 PC_UNUSED = 0.20                 # provisioned concurrency whose busiest day used less than this share
@@ -75,6 +97,7 @@ SHARD_PRICE_MONTH = 0.015 * HOURS_A_MONTH
 SHARD_BYTES_DAY = 1024 * 1024 * 86400  # 1 MiB/s written per shard
 ALARM_PRICE_MONTH = {"standard": 0.10, "high": 0.30}  # per metric the alarm reads
 CAPACITY_UNUSED = 0.20  # tables and streams whose busiest day averaged less than this share of what is provisioned
+LOW_USE_DAYS, LOW_USE_OF, LOW_USE_CPU, LOW_USE_BYTES = 4, 14, 10, 5e6  # Trusted Advisor 'Low utilization Amazon EC2 instances'
 MIN_MONTHLY = 1.0       # waste below this a month is not worth a finding
 ASYNC_PRINCIPALS = {"events.amazonaws.com", "s3.amazonaws.com", "sns.amazonaws.com", "iot.amazonaws.com",
                     "logs.amazonaws.com", "ses.amazonaws.com", "config.amazonaws.com"}
@@ -152,6 +175,10 @@ RULES = {
     "EVENTS_NOT_OBSERVED": ("Live rule: nobody is alerted when delivery fails",
                             "A target that stops accepting events (permissions, throttling, a deleted target) goes unseen.",
                             "", "HARNESS_AWS_11", "Alarm on FailedInvocations for the rule with an action someone receives."),
+    "LINK_BROKEN": ("Points at something that no longer exists", "Whatever is sent there is lost: the function, queue, topic or "
+                    "state machine was deleted and the link left behind.", "", "",
+                    "Ask the owner whether the work is still wanted: then point the link at what replaced the deleted "
+                    "resource, else delete the link."),
     "EVENTS_TARGET_NO_DLQ": ("Rule target without dead-letter queue", "Events EventBridge cannot deliver are dropped "
                              "after retries, with no copy to replay.", "", "",
                              "Give each target a DeadLetterConfig (an SQS queue), and alarm on that queue."),
@@ -205,6 +232,10 @@ RULES = {
                               "stream if nothing writes to it."),
     "ALARM_ORPHANED": ("Alarm on a resource that no longer exists", "It can never fire, and is billed every month.", "", "",
                        "Confirm the resource is gone, then delete the alarm (delete-alarms)."),
+    "EC2_LOW_USE": ("Running instance barely used", "At most 10 % CPU and 5 MB of network traffic on 4 or more of the last 14 "
+                    "days, and billed by the hour. Trusted Advisor 'Low utilization Amazon EC2 instances'.", "", "",
+                    "Ask its users what it does: CPU and network do not show memory, GPU or standby use. Then stop it, "
+                    "schedule it or choose a smaller type."),
     "TAG_MISSING": ("Linked to the scope, but untagged", "Tag-based reports, cost allocation and access policies miss it.",
                     "", "", "Add the scope's tag, so the next scoped review and the bill find it without the link."),
     "IDLE": ("Idle", "No traffic in the window, no trigger, no stack, not AWS-created.", "", "",
@@ -216,7 +247,8 @@ IDLE_TITLES = {"function": "Function not invoked in the window", "queue": "Queue
                "service": "ECS service scaled to zero", "cluster": "ECS cluster with nothing running",
                "log_group": "Log group of a deleted function", "load_balancer": "Load balancer with no traffic",
                "instance": "Instance stopped 30 days or more", "volume": "Volume not attached to any instance",
-               "address": "Elastic IP not attached to anything", "nat_gateway": "NAT gateway with no traffic",
+               "address": "Elastic IP not in use",
+               "classic_lb": "Classic Load Balancer with no traffic", "database": "Database nobody connects to", "nat_gateway": "NAT gateway with no traffic",
                "vpc_endpoint": "Interface endpoint with no traffic"}
 # what a workload is named after: what does the work, never a volume, address or log group when anything else is there
 NAME_RANK = {kind: 0 for kind in ("function", "service", "queue", "state_machine", "api")}
@@ -290,9 +322,23 @@ SERIES = {"function": (("AWS/Lambda", "Invocations", "Sum"), ("AWS/Lambda", "Err
 # Configuration findings never outrank failures and missing alarms, whatever state their resource is in.
 CONFIGURATION = {"LAMBDA_RUNTIME", "LAMBDA_TRACING", "LOG_RETENTION", "SQS_DLQ", "ECS_INSIGHTS", "ECS_NO_LOGS", "S3_LIFECYCLE",
                  "LAMBDA_PC_UNUSED", "TAG_MISSING", "EVENTS_TARGET_NO_DLQ", "CONNECT_FLOW_LOGS", "STREAM_NO_FAILURE_HANDLING",
-                 "S3_LIFECYCLE_GAPS", "CLOUDTRAIL_DUPLICATE", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED"}
+                 "S3_LIFECYCLE_GAPS", "CLOUDTRAIL_DUPLICATE", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED",
+                 "EC2_LOW_USE"}
 # Cleanup candidates: nothing would break if they went.
 WASTE = {"IDLE", "ELB_NO_TARGETS", "ALARM_ORPHANED"}
+# What a link can point at, by the service in its ARN: the word for it, the listing that proves it gone, and a command that
+# shows it. A link to anything else is not judged.
+LINK_TARGETS = {
+    "lambda": ("function", ("lambda", "list_functions"), "aws lambda get-function-configuration {cli} --function-name {name}"),
+    "sqs": ("queue", ("sqs", "list_queues"), "aws sqs get-queue-url {cli} --queue-name {name}"),
+    "sns": ("topic", ("sns", "list_topics"), "aws sns list-topics {cli} --query \"Topics[?TopicArn=='{arn}']\""),
+    "states": ("state machine", ("stepfunctions", "list_state_machines"),
+               "aws stepfunctions describe-state-machine {cli} --state-machine-arn {arn}")}
+LINK_VERBS = {"triggers": "sends events to", "dead-letter": "sends failed messages to", "destination OnFailure": "sends failed events to",
+              "destination OnSuccess": "sends results to", "notifies": "notifies", "subscription": "delivers to",
+              "alarm action": "notifies"}
+ANY_NAMESPACE = "*"  # agents and scripts publish an instance's metrics under names of their own
+INSTANCE_ID = re.compile(r"i-[0-9a-f]{8}([0-9a-f]{9})?")  # Amazon Connect and SSM use the InstanceId dimension for other IDs
 # Alarm dimensions naming a resource this review lists, by the namespace that uses them; the listing that proves it gone.
 ALARM_TARGETS = {("AWS/Lambda", "FunctionName"): ("lambda", "list_functions"), ("AWS/SQS", "QueueName"): ("sqs", "list_queues"),
                  ("AWS/ApplicationELB", "LoadBalancer"): ("elbv2", "describe_load_balancers"),
@@ -301,7 +347,8 @@ ALARM_TARGETS = {("AWS/Lambda", "FunctionName"): ("lambda", "list_functions"), (
                  ("AWS/ApiGateway", "ApiName"): ("apigateway", "get_rest_apis"), ("AWS/ApiGateway", "ApiId"): ("apigatewayv2", "get_apis"),
                  ("AWS/DynamoDB", "TableName"): ("dynamodb", "list_tables"), ("AWS/SNS", "TopicName"): ("sns", "list_topics"),
                  ("AWS/Kinesis", "StreamName"): ("kinesis", "list_streams"),
-                 ("AWS/NATGateway", "NatGatewayId"): ("ec2", "describe_nat_gateways")}
+                 ("AWS/NATGateway", "NatGatewayId"): ("ec2", "describe_nat_gateways"),
+                 (ANY_NAMESPACE, "InstanceId"): ("ec2", "describe_instances")}
 # What went wrong, as opposed to what is missing: a resource with one of these and a missing alarm is at risk.
 FAILURE_RULES = {"LAMBDA_ERRORS", "LAMBDA_THROTTLES", "SQS_MESSAGE_AGE", "DLQ_HAS_MESSAGES", "ECS_UNSTABLE",
                  "ELB_NO_HEALTHY_TARGET", "EVENTS_FAILED", "CONNECT_FAILURES", "SFN_FAILED", "APIGW_5XX", "STREAM_ITERATOR_AGE"}
@@ -331,7 +378,7 @@ CONSEQUENCES = {
     ("events", "list_targets_by_rule"): "EventBridge targets and their dead-letter queues unknown: idle never claimed.",
     ("connect", "list_instances"): "Amazon Connect instances not reviewed.",
     ("connect", "list_instance_attributes"): "Whether contact flow logs are on is unknown.",
-    ("cloudwatch", "list_metrics"): "Contact flow errors unknown.",
+    ("cloudwatch", "list_metrics"): "Contact flow errors, bucket sizes and AWS's own estimate of the bill unknown.",
     ("scheduler", "list_schedules"): "Scheduler triggers unknown: idle never claimed.",
     ("pipes", "list_pipes"): "Pipes unknown: idle never claimed.",
     ("s3", "list_buckets"): "S3 not reviewed.",
@@ -348,6 +395,11 @@ CONSEQUENCES = {
     ("ec2", "describe_instances"): "EC2 instances not reviewed.",
     ("ec2", "describe_volumes"): "Unattached EBS volumes not reviewed.",
     ("ec2", "describe_addresses"): "Unused Elastic IPs not reviewed.",
+    ("ec2", "describe_snapshots"): "EBS snapshots missing from the cost estimate.",
+    ("ec2", "describe_images"): "Which EBS snapshots back an image is unknown.",
+    ("elb", "describe_load_balancers"): "Classic Load Balancers not reviewed.",
+    ("rds", "describe_db_instances"): "RDS and Aurora databases not reviewed, and missing from the cost estimate.",
+    ("rds", "describe_db_snapshots"): "Database snapshots missing from the cost estimate.",
     ("ec2", "describe_nat_gateways"): "Idle NAT gateways not reviewed; alarms on deleted ones not found.",
     ("ec2", "describe_vpc_endpoints"): "Idle interface endpoints not reviewed.",
     ("cloudtrail", "get_event_selectors"): "Whether two trails record the same management events, billed twice, is unknown.",
@@ -437,6 +489,7 @@ class Review:
         self.s = snapshot
         self.cli = f"--region {snapshot.region}"
         self.resources = {}
+        self.listings = {}
         self.edges = []
         self.metrics = self.load_metrics()
         self.tags = self.load_tags()
@@ -576,6 +629,20 @@ class Review:
             todo += self.parents.get(parent["AlarmName"], [])
         return own + sorted(inherited)
 
+    def deleted(self, arn):
+        """(word, name, command that shows it) when an ARN names something here that its complete listing does not hold."""
+        parts = str(arn).split(":")
+        if len(parts) < 6 or parts[2] not in LINK_TARGETS or parts[3:5] != [self.s.region, self.s.account]:
+            return None
+        word, listing, command = LINK_TARGETS[parts[2]]
+        if not self.s.find(*listing) or self.s.blind(*listing):
+            return None
+        arn = ":".join(parts[:7])  # without a function's alias or version
+        name = parts[5] if parts[2] in ("sqs", "sns") else parts[-1] if len(parts) < 7 else parts[6]
+        if (arn if parts[2] == "states" else name) in self.listed(*listing):
+            return None
+        return word, name, command.format(cli=self.cli, name=name, arn=arn)
+
     def load_subscriptions(self):
         subs = {}
         for call in self.s.find("sns", "list_subscriptions_by_topic"):
@@ -630,6 +697,11 @@ class Review:
             self.add(cluster["clusterArn"], "cluster", cluster["clusterName"], cluster)
         for lb in self.s.items("elbv2", "describe_load_balancers", "LoadBalancers"):
             self.add(lb["LoadBalancerArn"], "load_balancer", lb["LoadBalancerName"], lb, to_dt(lb.get("CreatedTime")))
+        for lb in self.s.items("elb", "describe_load_balancers", "LoadBalancerDescriptions"):
+            self.add(f"arn:aws:elasticloadbalancing:{self.s.region}:{self.s.account}:loadbalancer/{lb['LoadBalancerName']}",
+                     "classic_lb", lb["LoadBalancerName"], lb, to_dt(lb.get("CreatedTime")))
+        for db in self.s.items("rds", "describe_db_instances", "DBInstances"):
+            self.add(db["DBInstanceArn"], "database", db["DBInstanceIdentifier"], db, to_dt(db.get("InstanceCreateTime")))
         prefix = f"arn:aws:ec2:{self.s.region}:{self.s.account}"
         for reservation in self.s.items("ec2", "describe_instances", "Reservations"):
             for instance in reservation.get("Instances", []):
@@ -771,6 +843,9 @@ class Review:
             for binding in res["raw"].get("loadBalancers", []):
                 for lb in groups.get(binding.get("targetGroupArn"), {}).get("LoadBalancerArns", []):
                     self.edge(lb, res["arn"], "routes to")
+        for res in self.by_type("classic_lb"):
+            for instance in res["raw"].get("Instances", []):
+                self.edge(res["arn"], f"{prefix}:instance/{instance['InstanceId']}", "routes to")
         for res in self.by_type("volume"):
             for attachment in res["raw"].get("Attachments", []):
                 self.edge(res["arn"], f"{prefix}:instance/{attachment['InstanceId']}", "attached to")
@@ -904,6 +979,9 @@ class Review:
             for action, via in actions:
                 if ":sns:" not in action:
                     return True, f"alarm {via} acts on {action.split(':')[2]}"
+                if self.deleted(action):
+                    why.append(f"alarm {via} notifies {action.rsplit(':', 1)[-1]}, which no longer exists")
+                    continue
                 subs = self.subscriptions.get(action)
                 if subs is None:
                     # SNS delivers only to confirmed subscribers, so deliveries settle what the denied list cannot
@@ -991,6 +1069,7 @@ class Review:
     # ---------- rules ----------
     def evaluate(self):
         findings, state = [], {}
+        window = self.s.data.get("window_days", 90)
         blind_triggers = any(self.s.blind(*call) for call in TRIGGER_CALLS)
         stacks_readable = bool(self.s.find("cloudformation", "describe_stacks")) and not any(
             self.s.blind("cloudformation", operation) for operation in ("describe_stacks", "list_stack_resources"))
@@ -1149,8 +1228,10 @@ class Review:
             failed = self.daily("AWS/Events", "FailedInvocations", "Sum", name) or {}
             bad = sorted(day for day, v in failed.items() if v)
             if bad:
+                lost = [self.deleted(t["Arn"]) for t in self.s.items("events", "list_targets_by_rule", "Targets", Rule=name)]
                 add("EVENTS_FAILED", res, f"{int(sum(failed.values()))} event(s) not delivered on {len(bad)} day(s), "
-                                          f"first {bad[0][:10]}, last {self.ago(bad[-1])}",
+                                          f"first {bad[0][:10]}, last {self.ago(bad[-1])}"
+                                          + "".join(f"; its target {word} {gone} no longer exists" for word, gone, _ in filter(None, lost)),
                     self.stats_cmd("AWS/Events", "FailedInvocations", "Sum", "RuleName", name), days={d[:10] for d in bad})
             observed, why = self.reach(lambda dims, n=name: ("RuleName", n) in dims, "FailedInvocations")
             if live and observed is False:
@@ -1344,17 +1425,33 @@ class Review:
             state[res["arn"]] = {"live": bool(traffic), "failing": failing, "now": failing, "observed": observed,
                                  "route": why if observed else ""}
 
+        for res in self.by_type("classic_lb"):
+            name, counts = res["name"], [self.metric("AWS/ELB", m, "Sum", res["name"]) for m in ("RequestCount", "HTTPCode_ELB_5XX")]
+            if None in counts or self.stacks.get(res["arn"]):
+                continue
+            requests, registered = sum(map(sum, counts)), res["raw"].get("Instances", [])
+            if requests and registered:
+                continue
+            add("ELB_NO_TARGETS" if requests else "IDLE", res,
+                (f"no instance registered; still receives requests ({requests:,.0f} in {window} days): find what calls it "
+                 "before deleting" if requests else f"no requests or connections in {window} days; "
+                 f"{plural(len(registered), 'instance')} registered") + f"; about ${CLASSIC_LB_PRICE_MONTH:,.2f} a month",
+                self.stats_cmd("AWS/ELB", "RequestCount", "Sum", "LoadBalancerName", name), monthly=CLASSIC_LB_PRICE_MONTH)
+            state[res["arn"]] = {"idle": True}
+
         stopped_before = self.s.collected_at - timedelta(days=STOPPED_DAYS)
         volumes = {r["raw"]["VolumeId"]: r["raw"] for r in self.by_type("volume")}
+        stopped = {}
         for res in self.by_type("instance"):
             raw = res["raw"]
             since = re.search(r"\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", raw.get("StateTransitionReason", ""))
             when = to_dt(since.group(1).replace(" ", "T") + "+00:00") if since else None
             if raw.get("State", {}).get("Name") != "stopped" or not when or when > stopped_before:
                 continue
+            stopped[raw["InstanceId"]] = f"{res['name']}, stopped since {when:%Y-%m-%d}"
             disks = [volumes.get(m.get("Ebs", {}).get("VolumeId"), {}) for m in raw.get("BlockDeviceMappings", [])]
             size = sum(d.get("Size", 0) for d in disks)
-            monthly = sum(d.get("Size", 0) * EBS_PRICE_GB_MONTH.get(d.get("VolumeType"), 0.08) for d in disks)
+            monthly = sum(map(volume_cost, disks))
             add("IDLE", res, f"stopped since {when:%Y-%m-%d}; its {size} GB of EBS volumes are still billed, "
                              f"about ${monthly:,.2f} a month", f"aws ec2 describe-instances {self.cli} --instance-ids {raw['InstanceId']} "
                              '--query "Reservations[].Instances[].[State.Name,StateTransitionReason]"', monthly=monthly,
@@ -1363,15 +1460,17 @@ class Review:
         for res in self.by_type("volume"):
             raw = res["raw"]
             if raw.get("State") == "available":
-                monthly = raw.get("Size", 0) * EBS_PRICE_GB_MONTH.get(raw.get("VolumeType"), 0.08)
-                add("IDLE", res, f"not attached to any instance; {raw.get('Size')} GB {raw.get('VolumeType')}, about ${monthly:,.2f} a month",
+                monthly = volume_cost(raw)
+                iops = f" with {raw['Iops']:,} IOPS" if raw.get("VolumeType") in IOPS_PRICE_MONTH and raw.get("Iops") else ""
+                add("IDLE", res, f"not attached to any instance; {raw.get('Size')} GB {raw.get('VolumeType')}{iops}, about ${monthly:,.2f} a month",
                     f"aws ec2 describe-volumes {self.cli} --volume-ids {raw['VolumeId']} --query \"Volumes[].[State,Size,CreateTime]\"",
                     monthly=monthly)
                 state[res["arn"]] = {"idle": True}
         for res in self.by_type("address"):
             raw = res["raw"]
-            if not raw.get("AssociationId"):
-                add("IDLE", res, f"not associated with anything; about ${EIP_PRICE_MONTH:,.2f} a month",
+            holder = stopped.get(raw.get("InstanceId"))
+            if holder or not raw.get("AssociationId"):
+                add("IDLE", res, f"{f'attached to {holder}' if holder else 'not associated with anything'}; about ${EIP_PRICE_MONTH:,.2f} a month",
                     f"aws ec2 describe-addresses {self.cli} --allocation-ids {raw['AllocationId']}", monthly=EIP_PRICE_MONTH)
                 state[res["arn"]] = {"idle": True}
 
@@ -1409,10 +1508,13 @@ class Review:
                     add("S3_LIFECYCLE_GAPS", res, "; ".join(gaps), f"aws s3api get-bucket-lifecycle-configuration {self.cli} --bucket {name}")
             state[res["arn"]] = {"live": None, "failing": False, "observed": None}
 
+        self.broken_links(add, state)
+        self.low_use(add)
+        self.idle_databases(add, state)
         self.capacity_rules(add, state)
         every_alarm = (self.alarms or []) + self.s.items("cloudwatch", "describe_alarms", "CompositeAlarms")
         for topic in sorted({a for alarm in every_alarm for a in alarm.get("AlarmActions", []) if ":sns:" in a}):
-            if self.subscriptions.get(topic, None) is None:
+            if self.subscriptions.get(topic, None) is None and not self.deleted(topic):
                 res = self.resources.get(topic) or {"arn": topic, "type": "topic", "name": topic.rsplit(":", 1)[-1]}
                 users = sorted(a["AlarmName"] for a in every_alarm if topic in a.get("AlarmActions", []))
                 delivered, failed = self.deliveries(topic.rsplit(":", 1)[-1])
@@ -1435,6 +1537,76 @@ class Review:
         if not any(r.get("AbortIncompleteMultipartUpload") for r in rules):
             gaps.append("no rule aborts unfinished multipart uploads")
         return gaps
+
+    def broken_links(self, add, state):
+        """Resources that still send to, or read from, something deleted: one finding each, whatever the number of links."""
+        # shortcut: a pipe with a deleted end is not judged, its edge does not name the pipe
+        schedules = {f"schedule:{s['Name']}": {"arn": s["Arn"], "type": "schedule", "name": s["Name"]}
+                     for s in self.s.items("scheduler", "list_schedules", "Schedules") if s.get("Arn") and s.get("State") != "DISABLED"}
+        alarms = {a["AlarmArn"]: {"arn": a["AlarmArn"], "type": "alarm", "name": a["AlarmName"]}
+                  for a in self.alarms or [] if a.get("ActionsEnabled", True)}
+        links = [(schedules.get(src) or alarms.get(src) or self.resources.get(src), LINK_VERBS[kind], dst)
+                 for src, dst, kind in self.edges if kind in LINK_VERBS]
+        links += [(self.resources.get(self.by_arn(m.get("FunctionArn"))), "reads", m.get("EventSourceArn"))
+                  for m in self.s.items("lambda", "list_event_source_mappings", "EventSourceMappings") if m.get("State") != "Disabled"]
+        broken = {}
+        for res, verb, target in links:
+            gone = self.deleted(target)
+            if (gone and res and not self.managed(res) and not state.get(res["arn"], {}).get("idle")
+                    and not (res["type"] == "event_rule" and res["raw"].get("State") != "ENABLED")):
+                word, name, command = gone
+                broken.setdefault(res["arn"], (res, {}))[1][f"{verb} {word} {name}, which no longer exists"] = command
+        for res, found in broken.values():
+            add("LINK_BROKEN", res, "; ".join(sorted(found)), found[min(found)])
+
+    def low_use(self, add):
+        """Running instances under Trusted Advisor's limits, priced like it: for the share of days they were barely used."""
+        since = (self.s.collected_at - timedelta(days=LOW_USE_OF)).date().isoformat()
+        until = self.s.today.isoformat()  # the snapshot day is not over
+        for res in self.by_type("instance"):
+            raw, key = res["raw"], res["raw"]["InstanceId"]
+            if raw.get("State", {}).get("Name") != "running":
+                continue
+            cpu, received, sent = ({day[:10]: value for day, value in (self.daily("AWS/EC2", metric, stat, key) or {}).items()}
+                                   for metric, stat in (("CPUUtilization", "Average"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum")))
+            quiet = [day for day in cpu if since <= day < until and day in received and day in sent
+                     and cpu[day] <= LOW_USE_CPU and received[day] + sent[day] <= LOW_USE_BYTES]
+            if len(quiet) < LOW_USE_DAYS:
+                continue
+            cost = instance_cost(raw)
+            price = f"; about ${cost:,.2f} a month on demand" if cost else ""
+            add("EC2_LOW_USE", res, f"{raw.get('InstanceType')}: at most {LOW_USE_CPU} % CPU and {LOW_USE_BYTES / 1e6:.0f} MB of traffic on "
+                                    f"{len(quiet)} of the last {LOW_USE_OF} days{price}",
+                self.stats_cmd("AWS/EC2", "CPUUtilization", "Average", "InstanceId", key), monthly=(cost or 0.0) * len(quiet) / LOW_USE_OF)
+
+    def idle_databases(self, add, state):
+        for res in self.by_type("database"):
+            raw, name = res["raw"], res["name"]
+            compute, storage = database_cost(raw)
+            role = ("; a read replica" if raw.get("ReadReplicaSourceDBInstanceIdentifier") else
+                    f"; in Aurora cluster {raw['DBClusterIdentifier']}, where it may be the failover target and storage is billed apart"
+                    if raw.get("DBClusterIdentifier") else "")
+            repro = self.stats_cmd("AWS/RDS", "DatabaseConnections", "Maximum", "DBInstanceIdentifier", name)
+            if raw.get("DBInstanceStatus") == "stopped":
+                again = str(raw.get("AutomaticRestartTime") or "")[:10]
+                add("IDLE", res, f"stopped; its {raw.get('AllocatedStorage', 0)} GB of storage is still billed, about ${storage:,.2f} a month, "
+                                 f"and RDS starts it again after 7 days{f' ({again})' if again else ''}{role}",
+                    f"aws rds describe-db-instances {self.cli} --db-instance-identifier {name} "
+                    '--query "DBInstances[].[DBInstanceStatus,AutomaticRestartTime,AllocatedStorage]"', monthly=storage)
+                state[res["arn"]] = {"idle": True}
+                continue
+            today = self.s.today.isoformat()  # the snapshot day is not over
+            daily = {day[:10]: value for day, value in (self.daily("AWS/RDS", "DatabaseConnections", "Maximum", name) or {}).items()}
+            since = (self.s.today - timedelta(days=DATABASE_IDLE_DAYS)).isoformat()
+            recent = [value for day, value in daily.items() if since <= day < today]
+            if len(recent) < DATABASE_IDLE_DAYS or any(recent) or daily.get(today):
+                continue
+            used = [day for day, value in daily.items() if value]
+            before = f"last on {max(used)}" if used else f"none in the {len(daily)} days of data"
+            price = f"about ${compute + storage:,.2f} a month" if compute else "its price is not in this review's extract"
+            add("IDLE", res, f"{raw.get('Engine')} {raw.get('DBInstanceClass')}{', Multi-AZ' if raw.get('MultiAZ') else ''}: no connection in "
+                             f"the last {DATABASE_IDLE_DAYS} days ({before}); {price}{role}", repro, monthly=(compute or 0.0) + storage)
+            state[res["arn"]] = {"idle": True}
 
     def capacity_rules(self, add, state):
         """What is billed by the hour while barely used: stage caches, provisioned tables and shards, duplicate trails, and
@@ -1535,7 +1707,8 @@ class Review:
             if alarm.get("StateValue") != "INSUFFICIENT_DATA" or any(q.get("AccountId") for q in alarm.get("Metrics", [])):
                 continue
             gone = sorted({(d["Name"], d["Value"]) for m in metrics for d in m.get("Dimensions", [])
-                           if (m.get("Namespace"), d["Name"]) in existing and d["Value"] not in existing[m["Namespace"], d["Name"]]
+                           for held in [existing.get((ANY_NAMESPACE if INSTANCE_ID.fullmatch(d["Value"]) else m.get("Namespace"), d["Name"]))]
+                           if held is not None and d["Value"] not in held
                            and not re.match(r"^[a-z]{2}(-[a-z]+)+-\d\.", d["Value"])})  # a Lambda@Edge replica
             if not gone:
                 continue
@@ -1550,7 +1723,10 @@ class Review:
 
     def listed(self, service, operation):
         """The names a listing holds, in the form alarm dimensions use."""
-        pick = {("lambda", "list_functions"): ("Functions", lambda i: [i["FunctionName"]]),
+        if (service, operation) in self.listings:
+            return self.listings[service, operation]
+        pick = {("ec2", "describe_instances"): ("Reservations", lambda r: [i["InstanceId"] for i in r["Instances"]]),
+                ("lambda", "list_functions"): ("Functions", lambda i: [i["FunctionName"]]),
                 ("sqs", "list_queues"): ("QueueUrls", lambda u: [u.rsplit("/", 1)[-1]]),
                 ("elbv2", "describe_load_balancers"): ("LoadBalancers", lambda b: [b["LoadBalancerArn"].split(":loadbalancer/", 1)[-1]]),
                 ("stepfunctions", "list_state_machines"): ("stateMachines", lambda m: [m["stateMachineArn"]]),
@@ -1565,10 +1741,41 @@ class Review:
         found = {n for item in self.s.items(service, operation, key) for n in names(item)}
         if (service, operation) == ("kinesis", "list_streams"):
             found |= {s["StreamName"] for s in self.s.items(service, operation, "StreamSummaries")}
+        self.listings[service, operation] = found
         return found
 
     def by_type(self, kind):
         return sorted((r for r in self.resources.values() if r["type"] == kind and not self.managed(r)), key=lambda r: r["name"])
+
+
+def volume_cost(volume):
+    """What a volume is billed a month: its size, and the performance provisioned on top, attached or not."""
+    kind, iops = volume.get("VolumeType"), volume.get("Iops") or 0
+    cost, floor = volume.get("Size", 0) * EBS_PRICE_GB_MONTH.get(kind, 0.08), 0
+    for ceiling, price in IOPS_PRICE_MONTH.get(kind, ()):
+        cost += max(min(iops, ceiling) - floor, 0) * price
+        floor = ceiling
+    if kind == "gp3":
+        cost += max(iops - GP3_INCLUDED[0], 0) * GP3_IOPS_PRICE_MONTH
+        cost += max((volume.get("Throughput") or 0) - GP3_INCLUDED[1], 0) * GP3_MIBPS_PRICE_MONTH
+    return cost
+
+
+def instance_cost(instance):
+    """On-demand price a month, or None: Spot prices move, and SQL Server and Marketplace licences are not in the extract."""
+    hourly = (None if instance.get("InstanceLifecycle") else
+              EC2_PRICES["hourly"].get(instance.get("UsageOperation"), {}).get(instance.get("InstanceType")))
+    return hourly and hourly * HOURS_A_MONTH
+
+
+def database_cost(db):
+    """(compute or None when the engine's licence sets the price, storage) a month. Aurora bills storage on the cluster."""
+    zones = 2 if db.get("MultiAZ") else 1
+    hourly = RDS_PRICES["hourly"].get(db.get("Engine"), {}).get(db.get("DBInstanceClass"))
+    kind = db.get("StorageType")
+    storage = 0.0 if db.get("Engine", "").startswith("aurora") else zones * (
+        db.get("AllocatedStorage", 0) * RDS_STORAGE_PRICE_GB_MONTH.get(kind, 0.115) + (db.get("Iops") or 0) * RDS_IOPS_PRICE_MONTH.get(kind, 0))
+    return hourly and hourly * HOURS_A_MONTH * zones, storage
 
 
 def management_events(selectors):
@@ -1610,7 +1817,7 @@ def iam_action(service, operation):
     """The IAM action behind a boto3 call: what to ask the account owner for when it is denied."""
     if service.startswith("apigateway"):
         return "apigateway:GET"  # API Gateway authorises reads by HTTP verb, not by operation
-    return f"{IAM_PREFIX.get(service, service)}:{''.join(part.title() for part in operation.split('_'))}"
+    return f"{IAM_PREFIX.get(service, service)}:{''.join('DB' if part == 'db' else part.title() for part in operation.split('_'))}"
 
 
 # The snapshot services that read a resource, by the service in its ARN, where the two names differ.
@@ -1622,6 +1829,8 @@ def readers(resource):
     """The snapshot services whose denial hides a finding on this resource: its own, and CloudWatch for metrics."""
     parts = resource.split(":")
     service = parts[2] if len(parts) > 2 else ""
+    if service == "elasticloadbalancing" and resource.count("/") == 1:  # loadbalancer/NAME: a Classic one, from its own API
+        return {"elb", "cloudwatch"}
     return ARN_SERVICES.get(service, {service}) | {"cloudwatch"}
 
 
@@ -1633,7 +1842,10 @@ RULE_READERS["LAMBDA_ASYNC_FAILURE"] = {"events", "scheduler", "s3", "sns"}
 # Whether a queue is a dead-letter queue, and so which rules judge it, is read from what sends its failures there.
 for _rule in ("SQS_DLQ", "SQS_NOT_OBSERVED", "DLQ_NOT_OBSERVED", "DLQ_HAS_MESSAGES"):
     RULE_READERS[_rule] = RULE_READERS.get(_rule, set()) | {"lambda", "events"}
+RULE_READERS["LINK_BROKEN"] = {listing[0] for _, listing, _ in LINK_TARGETS.values()}
 RULE_READERS["ELB_NO_TARGETS"] = {"elbv2"}
+INSTANCE_USE = "AWS/EC2"  # not a service: whether the snapshot holds instance metrics, which older collectors never asked for
+RULE_READERS["EC2_LOW_USE"] = {INSTANCE_USE}
 RULE_READERS["ALARM_ORPHANED"] = {service for service, _ in ALARM_TARGETS.values()}
 
 
@@ -1668,8 +1880,114 @@ def outside_label(ref):
     return ref.rsplit(":", 1)[-1].rsplit("/", 1)[-1] or ref
 
 
+def billed(review):
+    """AWS's own running total of the month's charges, from CloudWatch: the whole account, one row per service."""
+    prefix, months = "AWS/Billing|EstimatedCharges|Maximum|", {}
+    for name in sorted(label.removeprefix(prefix) for label in review.metrics or () if label.startswith(prefix)):
+        for day, value in sorted(review.daily("AWS/Billing", "EstimatedCharges", "Maximum", name).items()):
+            months.setdefault(day[:7], {})[name] = round(value, 2)  # a running total, so the month's last day; its first may still hold the month before
+    names = sorted({n for row in months.values() for n in row})
+    names = [n for n in names if n != "Total"] or names
+    rows = [[n, [row.get(n, 0.0) for _, row in sorted(months.items())]] for n in names]
+    return sorted(months), sorted((r for r in rows if any(r[1])), key=lambda r: ([-x for x in r[1][::-1]], r[0]))
+
+
+def estimate(review):
+    """What this snapshot's resources cost a month at list price, for a caller who may not read the bill. An estimate from
+    what is there now: no discounts, and nothing billed by use except log ingestion."""
+    s, rows = review.s, []
+
+    def row(label, costs, note=""):
+        costs = list(costs)
+        if costs:
+            rows.append({"label": label, "count": len(costs), "usd": round(sum(costs), 2), "note": note})
+
+    running = [r for r in review.by_type("instance") if r["raw"].get("State", {}).get("Name") == "running"]
+    snapshots = s.items("ec2", "describe_snapshots", "Snapshots")
+    in_image = {b["Ebs"]["SnapshotId"] for image in s.items("ec2", "describe_images", "Images")
+                for b in image.get("BlockDeviceMappings", []) if b.get("Ebs", {}).get("SnapshotId")}
+    latest = {}
+    for snap in snapshots:
+        latest[snap["VolumeId"]] = max(latest.get(snap["VolumeId"], ""), str(snap["StartTime"])[:10])
+    instances = []
+    for res in running:
+        raw, key = res["raw"], res["raw"]["InstanceId"]
+        average, peak = (review.metric("AWS/EC2", "CPUUtilization", stat, key) for stat in ("Average", "Maximum"))
+        cost = instance_cost(raw)
+        backups = [latest.get(b.get("Ebs", {}).get("VolumeId"), "") for b in raw.get("BlockDeviceMappings", [])]
+        instances.append({"name": res["name"], "id": key, "type": raw.get("InstanceType", ""), "usd": cost and round(cost, 2),
+                          "cpu": round(sum(average) / len(average), 1) if average else None,
+                          "peak": round(max(peak), 1) if peak else None,
+                          "alarm": review.reach(lambda dims, i=key: ("InstanceId", i) in dims)[0],
+                          "snapshot": None if s.blind("ec2", "describe_snapshots") or not s.find("ec2", "describe_snapshots")
+                          else max(backups, default="")})
+    instances.sort(key=lambda i: (-(i["usd"] or 0), i["name"], i["id"]))
+    unpriced = sum(1 for i in instances if not i["usd"])
+    row("EC2 instances running", [i["usd"] or 0 for i in instances],
+        "on demand" + (f"; {unpriced} not priced (Spot, a licence such as SQL Server, or a snapshot from an older collector)" if unpriced else ""))
+    databases = [r["raw"] for r in review.by_type("database")]
+    priced = [(0.0 if d.get("DBInstanceStatus") == "stopped" else database_cost(d)[0], database_cost(d)[1]) for d in databases]
+    without = sum(1 for compute, _ in priced if compute is None)
+    row("RDS databases", [(compute or 0) + storage for compute, storage in priced], "on demand, with storage (not Aurora's)"
+        + (f"; {without} counted without compute: the licence sets the price" if without else ""))
+    alive = {d["DBInstanceIdentifier"] for d in databases}
+    kept = s.items("rds", "describe_db_snapshots", "DBSnapshots")
+    orphans = [snap for snap in kept if snap["DBInstanceIdentifier"] not in alive]
+
+    def backup(snap):
+        return snap.get("AllocatedStorage", 0) * RDS_SNAPSHOT_PRICE_GB_MONTH
+
+    row("Database snapshots", map(backup, kept), "manual ones, at most: each is counted at the database's full size"
+        + (f". {len(orphans)} are of a database that is gone: at most ${sum(map(backup, orphans)):,.2f} of it"
+           if orphans and not s.blind("rds", "describe_db_instances") else ""))
+    row("EBS volumes", [volume_cost(r["raw"]) for r in review.by_type("volume")], "size and provisioned performance, attached or not")
+
+    def stored(snap):
+        size = snap["FullSnapshotSizeInBytes"] / 2**30 if "FullSnapshotSizeInBytes" in snap else snap.get("VolumeSize", 0)
+        return size * EBS_SNAPSHOT_PRICE_GB_MONTH.get(snap.get("StorageTier"), EBS_SNAPSHOT_PRICE_GB_MONTH["standard"])
+
+    volumes, before = {r["raw"]["VolumeId"] for r in review.by_type("volume")}, s.collected_at - timedelta(days=SNAPSHOT_OLD_DAYS)
+    left = [snap for snap in snapshots if snap["VolumeId"] not in volumes and snap["SnapshotId"] not in in_image
+            and to_dt(snap["StartTime"]) < before]
+    known = s.find("ec2", "describe_images") and not s.blind("ec2", "describe_images") and not s.blind("ec2", "describe_volumes")
+    row("EBS snapshots", map(stored, snapshots), "at most: each is counted whole, AWS bills only the blocks that changed"
+        + (f". {len(left)} are over a year old, from a volume that is gone and in no image of this account: at most "
+           f"${sum(map(stored, left)):,.2f} of it" if left and known else ""))
+    row("Load balancers", [{"application": LB_PRICE_MONTH, "network": LB_PRICE_MONTH}.get(r["raw"].get("Type"), GATEWAY_LB_PRICE_MONTH)
+                           for r in review.by_type("load_balancer")] + [CLASSIC_LB_PRICE_MONTH for _ in review.by_type("classic_lb")],
+        "before traffic")
+    row("Elastic IPs", [EIP_PRICE_MONTH for _ in review.by_type("address")], "other public IPv4 addresses cost the same and are not listed here")
+    row("NAT gateways", [NAT_PRICE_MONTH for _ in review.by_type("nat_gateway")], "before traffic")
+    row("Interface endpoints", [max(len(r["raw"].get("SubnetIds", [])), 1) * ENDPOINT_PRICE_AZ_MONTH for r in review.by_type("vpc_endpoint")],
+        "before traffic")
+    prefix, buckets = "AWS/S3|BucketSizeBytes|Average|", {}
+    for label, values in (review.metrics or {}).items():
+        if label.startswith(prefix) and values:
+            bucket, kind = label.removeprefix(prefix).rsplit("/", 1)
+            buckets[bucket] = buckets.get(bucket, 0) + values[-1] / 2**30 * S3_PRICE_GB_MONTH.get(kind, S3_PRICE_GB_MONTH["StandardStorage"])
+    largest = max(buckets, key=lambda b: (buckets[b], b), default="")
+    row("S3 storage", buckets.values(), f"before requests and transfer; {largest} is ${buckets[largest]:,.2f} of it" if largest else "")
+    groups = review.by_type("log_group")
+    row("Log storage", [g["raw"].get("storedBytes", 0) / 1e9 * LOG_PRICE_GB_MONTH for g in groups])
+    since = (s.collected_at - timedelta(days=30)).date().isoformat()
+    ingested = sum(v for day, v in (review.daily("AWS/Logs", "IncomingBytes", "Sum", "all") or {}).items() if day[:10] >= since) / 2**30
+    if ingested:
+        rows.append({"label": "Log ingestion", "count": len(groups), "usd": round(ingested * LOG_INGEST_PRICE_GB, 2),
+                     "note": f"{ingested:,.1f} GB in the last 30 days"})
+    row("CloudWatch alarms", [ALARM_PRICE_MONTH["high" if (a.get("Period") or 60) < 60 else "standard"]
+                              * max(sum(1 for q in a.get("Metrics", []) if q.get("MetricStat")), 1) for a in review.alarms or []])
+    rows.sort(key=lambda r: (-r["usd"], r["label"]))
+    unread = [label for label, service, operation in (
+        ("EC2 instances", "ec2", "describe_instances"), ("EBS volumes", "ec2", "describe_volumes"),
+        ("RDS databases", "rds", "describe_db_instances"), ("load balancers", "elbv2", "describe_load_balancers"))
+        if not any(c["status"] == "ok" for c in s.find(service, operation))]
+    return {"rows": rows, "unread": unread, "total": round(sum(r["usd"] for r in rows), 2), "instances": instances, "read": EC2_PRICES["read"],
+            "region": EC2_PRICES["region"]}
+
+
 def costs(review):
-    """Spend by service (Cost Explorer, when collected), savings (Cost Optimization Hub) and log storage."""
+    """Spend by service (Cost Explorer when collected, else CloudWatch's billing metric), savings (Cost Optimization Hub),
+    log storage and an estimate at list price."""
     s = review.s
     logs = sorted(((r["raw"].get("storedBytes", 0), r["name"], bool(r["raw"].get("retentionInDays")))
                    for r in review.by_type("log_group")), key=lambda x: (-x[0], x[1]))
@@ -1686,7 +2004,7 @@ def costs(review):
         for group in period.get("Groups", []):
             row = by_service.setdefault(group["Keys"][0], [0.0] * len(periods))
             row[index] = round(float(group["Metrics"]["UnblendedCost"]["Amount"]), 2)
-    spend = {"status": {"missing": "not collected"}.get(status, status),
+    spend = {"status": {"missing": "not collected"}.get(status, status), "source": "explorer",
              "months": [p["TimePeriod"]["Start"][:7] for p in periods],
              "estimated": any(p.get("Estimated") for p in periods),
              "unit": next((g["Metrics"]["UnblendedCost"]["Unit"] for p in periods for g in p.get("Groups", [])), "USD"),
@@ -1694,6 +2012,13 @@ def costs(review):
              "repro": f"aws ce get-cost-and-usage --region us-east-1 --time-period Start={periods[0]['TimePeriod']['Start']},"
                       f"End={periods[-1]['TimePeriod']['End']} --granularity MONTHLY --metrics UnblendedCost "
                       f"--group-by Type=DIMENSION,Key=SERVICE --filter '{json.dumps(spend_filter)}'" if periods else ""}
+    months, rows = billed(review)
+    if not spend["rows"] and rows:
+        spend = {"status": "ok", "source": "cloudwatch", "months": months, "estimated": True, "unit": "USD", "rows": rows,
+                 "repro": "aws cloudwatch list-metrics --region us-east-1 --namespace AWS/Billing"}
+    listed = [c for c in s.find("cloudwatch", "list_metrics", Namespace="AWS/Billing") if c["status"] == "ok"]
+    silent = sorted(a["AlarmName"] for a in review.alarms or [] if a.get("Namespace") == "AWS/Billing"
+                    and a.get("StateValue") == "INSUFFICIENT_DATA") if listed and not rows else []
     status, page = s.page("cost-optimization-hub", "list_enrollment_statuses")
     enrolled = any(item.get("status") == "Active" for item in page.get("items", []))
     recommendations = sorted(({"id": r.get("recommendationId", ""), "resource": r.get("resourceArn") or r.get("resourceId", ""),
@@ -1706,7 +2031,7 @@ def costs(review):
     hub = "not collected" if status == "missing" else status if status != "ok" else "ok" if enrolled else "not enrolled"
     if hub == "ok" and s.blind("cost-optimization-hub", "list_recommendations"):
         hub = "denied"
-    return {"logs": log_storage, "spend": spend, "hub": {"status": hub, "recommendations": recommendations,
+    return {"logs": log_storage, "spend": spend, "estimate": estimate(review), "silent_billing_alarms": silent, "hub": {"status": hub, "recommendations": recommendations,
                                                           "savings": round(sum(r["savings"] for r in recommendations), 2)}}
 
 
@@ -2147,7 +2472,7 @@ def examine(data):
 
 
 # Configuration rules that judge use: no longer found can mean busier, not changed.
-USAGE = {"LAMBDA_PC_UNUSED", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED"}
+USAGE = {"EC2_LOW_USE", "LAMBDA_PC_UNUSED", "APIGW_CACHE_UNUSED", "DDB_CAPACITY_UNUSED", "KINESIS_SHARDS_UNUSED"}
 
 
 def compare(before, now):
@@ -2158,7 +2483,8 @@ def compare(before, now):
     was, found = ({finding_id(f): f for f in e.findings if f["status"] == "FAIL"} for e in (before, now))
     was_unverified, unverified = ({finding_id(f) for f in e.findings if f["status"] == "UNVERIFIED"} for e in (before, now))
     there, here = before.review.resources, now.review.resources
-    called = [{c["service"] for c in e.snapshot.calls} for e in (before, now)]
+    called = [{c["service"] for c in e.snapshot.calls}
+              | {INSTANCE_USE for label in e.review.metrics or () if label.startswith(f"{INSTANCE_USE}|")} for e in (before, now)]
     # A service only the other snapshot called was never read here: an older collector, not an empty account.
     was_blind, blind = (
         {(c["service"], c["operation"]) for c in e.snapshot.calls if c["status"] in ("denied", "error")}
@@ -2202,13 +2528,13 @@ def compare(before, now):
             return "unchecked", "not readable this time" + (f": {', '.join(unreadable)}" if unreadable else "")
         if idle or not same_access(services(rule, arn)):  # found then, perhaps, only for what could not be read
             return "uncompared", ""
-        if rule not in CONFIGURATION | WASTE and before.state.get(arn, {}).get("live") and not now.state.get(arn, {}).get("live"):
+        if rule not in CONFIGURATION | WASTE | {"LINK_BROKEN"} and before.state.get(arn, {}).get("live") and not now.state.get(arn, {}).get("live"):
             return "gone", "no traffic now, which is not a fix"
         if rule in WASTE | USAGE:
             return "gone", "no longer looks unused"
         if rule in render.FAILURES and finding["days"]:  # the others see only the moment of the snapshot
             return "gone", f"no failure in the last {now.snapshot.data.get('window_days', 90)} days"
-        if rule in CONFIGURATION or rule.endswith("_NOT_OBSERVED") or rule == "LAMBDA_ASYNC_FAILURE":
+        if rule in CONFIGURATION or rule.endswith("_NOT_OBSERVED") or rule in ("LAMBDA_ASYNC_FAILURE", "LINK_BROKEN"):
             return "gone", "now passes"
         return "gone", "not seen this time"
 
