@@ -219,7 +219,7 @@ class Collector:
         aliases = sorted((r["params"]["FunctionName"], c["FunctionArn"].rsplit(":", 1)[-1])
                          for r in provisioned for c in self.items(r, "ProvisionedConcurrencyConfigs"))
 
-        urls = sorted(self.items(self.call("sqs", "list_queues"), "QueueUrls"))
+        urls = sorted(self.items(self.call("sqs", "list_queues", MaxResults=1000), "QueueUrls"))
         queues = self.each(lambda u: self.call("sqs", "get_queue_attributes", QueueUrl=u, AttributeNames=["All"]), urls)
         queue_names = sorted(u.rsplit("/", 1)[-1] for u in urls)
 

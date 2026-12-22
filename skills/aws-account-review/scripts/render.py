@@ -43,6 +43,7 @@ ACTIONS = {
     "STREAM_NO_FAILURE_HANDLING": "Stop failing records from blocking streams",
     "EVENTS_NOT_OBSERVED": "Add a delivery-failure alarm to EventBridge rules",
     "CONNECT_NOT_OBSERVED": "Add an alarm to the contact center",
+    "LINK_BROKEN": "Repair or remove links to deleted resources",
     "EVENTS_TARGET_NO_DLQ": "Give EventBridge targets a dead-letter queue",
     "CONNECT_FLOW_LOGS": "Turn on contact flow logs",
     "LAMBDA_THROTTLES": "Give throttled functions room",
@@ -79,7 +80,7 @@ TYPE_NAMES = {"function": "function", "queue": "queue", "topic": "topic", "log_g
               "instance": "EC2 instance", "volume": "EBS volume", "address": "Elastic IP", "event_rule": "EventBridge rule",
               "connect_instance": "Connect instance", "state_machine": "state machine", "api": "API", "table": "DynamoDB table",
               "stream": "Kinesis stream", "nat_gateway": "NAT gateway", "vpc_endpoint": "interface endpoint", "trail": "trail",
-              "alarm": "alarm", "classic_lb": "Classic Load Balancer", "database": "database"}
+              "alarm": "alarm", "schedule": "schedule", "classic_lb": "Classic Load Balancer", "database": "database"}
 PAGE = {"resources": 8, "workloads": 10, "findings": 25, "table": 15}  # items per page in the browser
 ALONE = "Not connected to anything"  # review.STANDALONE
 # edge kind -> (label on the arrow, verb in the sentence below the drawing)

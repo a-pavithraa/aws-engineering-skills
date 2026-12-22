@@ -340,6 +340,86 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual({"Marker": "next", "DBInstances": [self.DB]}, page)
 
 
+class BrokenLinkTest(unittest.TestCase):
+    HOME = "us-west-2:111122223333"
+    GONE = f"arn:aws:lambda:{HOME}:function:arv-deleted"
+
+    def rule(self, data, target, state="ENABLED", failed=()):
+        """One rule on the default bus with one target, whose deliveries failed on these days."""
+        arn = f"arn:aws:events:{self.HOME}:rule/arv-link"
+        data["calls"] += [
+            {"service": "events", "operation": "list_rules", "params": {}, "status": "ok", "pages": [
+                {"Rules": [{"Name": "arv-link", "Arn": arn, "State": state}]}]},
+            {"service": "events", "operation": "list_targets_by_rule", "params": {"Rule": "arv-link"}, "status": "ok", "pages": [
+                {"Targets": [{"Id": "t", "Arn": target}]}]},
+            {"service": "cloudwatch", "operation": "get_metric_data", "params": {}, "status": "ok", "pages": [{"MetricDataResults": [
+                {"Label": f"AWS/Events|{metric}|Sum|arv-link", "Timestamps": list(failed), "Values": [1.0] * len(failed)}
+                for metric in ("Invocations", "FailedInvocations")]}]}]
+        return data
+
+    def links(self, data):
+        return {f["name"]: f for f in review.build(data)["findings"] if f["rule"] == "LINK_BROKEN"}
+
+    def test_the_planted_account_has_no_broken_link(self):
+        for caller in ("admin", "client_shaped"):
+            self.assertEqual({}, self.links(snapshot(caller)))
+
+    def test_a_rule_that_fires_into_a_deleted_function_names_the_cause(self):
+        data = snapshot("admin")
+        today = datetime.fromisoformat(data["collected_at"]).date()
+        found = [f for f in review.build(self.rule(data, self.GONE, failed=[f"{today}T00:00:00+00:00"]))["findings"] if f["name"] == "arv-link"]
+        by_rule = {f["rule"]: f for f in found}
+        self.assertEqual((1, 1), (by_rule["LINK_BROKEN"]["tier"], by_rule["EVENTS_FAILED"]["tier"]))
+        self.assertIn("function arv-deleted, which no longer exists", by_rule["LINK_BROKEN"]["detail"])
+        self.assertIn("its target function arv-deleted no longer exists", by_rule["EVENTS_FAILED"]["detail"])
+        self.assertIn("get-function-configuration --region us-west-2 --function-name arv-deleted", by_rule["LINK_BROKEN"]["repro"])
+
+    def test_what_is_not_a_broken_link(self):
+        existing = next(f["FunctionArn"] for c in snapshot("admin")["calls"] if c["operation"] == "list_functions"
+                        for f in c["pages"][0]["Functions"])
+        for name, target, state in (("exists", existing, "ENABLED"), ("an alias of it", existing + ":live", "ENABLED"),
+                                    ("disabled rule", self.GONE, "DISABLED"),
+                                    ("another region", self.GONE.replace("us-west-2", "eu-west-1"), "ENABLED"),
+                                    ("another account", self.GONE.replace("111122223333", "444455556666"), "ENABLED"),
+                                    ("a service not listed here", f"arn:aws:inspector:{self.HOME}:target/0-a/template/0-b", "ENABLED")):
+            with self.subTest(name):
+                self.assertEqual({}, self.links(self.rule(snapshot("admin"), target, state)))
+        with self.subTest("the listing was denied"):
+            self.assertNotIn("arv-link", self.links(deny(self.rule(snapshot("admin"), self.GONE), "lambda", "list_functions")))
+
+    def test_failure_routes_schedules_and_mappings(self):
+        data = snapshot("admin")
+        queue = next(c for c in data["calls"] if c["operation"] == "get_queue_attributes"
+                     and c["params"]["QueueUrl"].endswith("/arv-orders"))["pages"][0]["Attributes"]
+        queue["RedrivePolicy"] = json.dumps({"deadLetterTargetArn": f"arn:aws:sqs:{self.HOME}:arv-gone-dlq", "maxReceiveCount": 3})
+        arn = f"arn:aws:scheduler:{self.HOME}:schedule/default/arv-nightly"
+        inject(data, "scheduler", "list_schedules", [{"Schedules": [
+            {"Name": "arv-nightly", "Arn": arn, "State": "ENABLED", "Target": {"Arn": self.GONE}},
+            {"Name": "arv-paused", "Arn": arn + "2", "State": "DISABLED", "Target": {"Arn": self.GONE}}]}])
+        mappings = next(c for c in data["calls"] if c["operation"] == "list_event_source_mappings")["pages"][0]["EventSourceMappings"]
+        mappings.append({"EventSourceArn": f"arn:aws:sqs:{self.HOME}:arv-gone-queue", "State": "Enabled",
+                         "FunctionArn": f"arn:aws:lambda:{self.HOME}:function:arv-no-alarm"})
+        found = self.links(data)
+        self.assertEqual({"arv-orders", "arv-nightly", "arv-no-alarm"}, set(found))
+        self.assertIn("sends failed messages to queue arv-gone-dlq, which no longer exists", found["arv-orders"]["detail"])
+        self.assertIn("reads queue arv-gone-queue, which no longer exists", found["arv-no-alarm"]["detail"])
+        self.assertEqual((arn, "schedule"), (found["arv-nightly"]["arn"], found["arv-nightly"]["type"]))
+
+    def test_an_alarm_on_a_deleted_topic_alerts_nobody(self):
+        for caller in ("admin", "client_shaped"):  # known even when subscribers cannot be read
+            with self.subTest(caller=caller):
+                data = snapshot(caller)
+                topic = f"arn:aws:sns:{self.HOME}:arv-gone-topic"
+                alarm = next(a for a in alarms_call(data)["pages"][0]["MetricAlarms"]
+                             if {"Name": "FunctionName", "Value": "arv-good"} in a.get("Dimensions", []) and a["MetricName"] == "Errors")
+                alarm["AlarmActions"] = [topic]
+                findings = review.build(data)["findings"]
+                missing = next(f for f in findings if (f["rule"], f["name"]) == ("LAMBDA_NOT_OBSERVED", "arv-good"))
+                self.assertIn("notifies arv-gone-topic, which no longer exists", missing["detail"])
+                self.assertIn(alarm["AlarmName"], {f["name"] for f in findings if f["rule"] == "LINK_BROKEN"})
+                self.assertNotIn("arv-gone-topic", {f["name"] for f in findings if f["rule"] == "ALARM_TOPIC_UNVERIFIED"})
+
+
 class EstimateTest(unittest.TestCase):
     def test_list_price_estimate_adds_up_and_says_what_it_leaves_out(self):
         data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [

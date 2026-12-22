@@ -175,6 +175,10 @@ RULES = {
     "EVENTS_NOT_OBSERVED": ("Live rule: nobody is alerted when delivery fails",
                             "A target that stops accepting events (permissions, throttling, a deleted target) goes unseen.",
                             "", "HARNESS_AWS_11", "Alarm on FailedInvocations for the rule with an action someone receives."),
+    "LINK_BROKEN": ("Points at something that no longer exists", "Whatever is sent there is lost: the function, queue, topic or "
+                    "state machine was deleted and the link left behind.", "", "",
+                    "Ask the owner whether the work is still wanted: then point the link at what replaced the deleted "
+                    "resource, else delete the link."),
     "EVENTS_TARGET_NO_DLQ": ("Rule target without dead-letter queue", "Events EventBridge cannot deliver are dropped "
                              "after retries, with no copy to replay.", "", "",
                              "Give each target a DeadLetterConfig (an SQS queue), and alarm on that queue."),
@@ -322,6 +326,17 @@ CONFIGURATION = {"LAMBDA_RUNTIME", "LAMBDA_TRACING", "LOG_RETENTION", "SQS_DLQ",
                  "EC2_LOW_USE"}
 # Cleanup candidates: nothing would break if they went.
 WASTE = {"IDLE", "ELB_NO_TARGETS", "ALARM_ORPHANED"}
+# What a link can point at, by the service in its ARN: the word for it, the listing that proves it gone, and a command that
+# shows it. A link to anything else is not judged.
+LINK_TARGETS = {
+    "lambda": ("function", ("lambda", "list_functions"), "aws lambda get-function-configuration {cli} --function-name {name}"),
+    "sqs": ("queue", ("sqs", "list_queues"), "aws sqs get-queue-url {cli} --queue-name {name}"),
+    "sns": ("topic", ("sns", "list_topics"), "aws sns list-topics {cli} --query \"Topics[?TopicArn=='{arn}']\""),
+    "states": ("state machine", ("stepfunctions", "list_state_machines"),
+               "aws stepfunctions describe-state-machine {cli} --state-machine-arn {arn}")}
+LINK_VERBS = {"triggers": "sends events to", "dead-letter": "sends failed messages to", "destination OnFailure": "sends failed events to",
+              "destination OnSuccess": "sends results to", "notifies": "notifies", "subscription": "delivers to",
+              "alarm action": "notifies"}
 ANY_NAMESPACE = "*"  # agents and scripts publish an instance's metrics under names of their own
 INSTANCE_ID = re.compile(r"i-[0-9a-f]{8}([0-9a-f]{9})?")  # Amazon Connect and SSM use the InstanceId dimension for other IDs
 # Alarm dimensions naming a resource this review lists, by the namespace that uses them; the listing that proves it gone.
@@ -474,6 +489,7 @@ class Review:
         self.s = snapshot
         self.cli = f"--region {snapshot.region}"
         self.resources = {}
+        self.listings = {}
         self.edges = []
         self.metrics = self.load_metrics()
         self.tags = self.load_tags()
@@ -612,6 +628,20 @@ class Review:
                 inherited += [(a, f"{alarm['AlarmName']} (in composite {parent['AlarmName']})") for a in parent.get("AlarmActions", [])]
             todo += self.parents.get(parent["AlarmName"], [])
         return own + sorted(inherited)
+
+    def deleted(self, arn):
+        """(word, name, command that shows it) when an ARN names something here that its complete listing does not hold."""
+        parts = str(arn).split(":")
+        if len(parts) < 6 or parts[2] not in LINK_TARGETS or parts[3:5] != [self.s.region, self.s.account]:
+            return None
+        word, listing, command = LINK_TARGETS[parts[2]]
+        if not self.s.find(*listing) or self.s.blind(*listing):
+            return None
+        arn = ":".join(parts[:7])  # without a function's alias or version
+        name = parts[5] if parts[2] in ("sqs", "sns") else parts[-1] if len(parts) < 7 else parts[6]
+        if (arn if parts[2] == "states" else name) in self.listed(*listing):
+            return None
+        return word, name, command.format(cli=self.cli, name=name, arn=arn)
 
     def load_subscriptions(self):
         subs = {}
@@ -949,6 +979,9 @@ class Review:
             for action, via in actions:
                 if ":sns:" not in action:
                     return True, f"alarm {via} acts on {action.split(':')[2]}"
+                if self.deleted(action):
+                    why.append(f"alarm {via} notifies {action.rsplit(':', 1)[-1]}, which no longer exists")
+                    continue
                 subs = self.subscriptions.get(action)
                 if subs is None:
                     # SNS delivers only to confirmed subscribers, so deliveries settle what the denied list cannot
@@ -1195,8 +1228,10 @@ class Review:
             failed = self.daily("AWS/Events", "FailedInvocations", "Sum", name) or {}
             bad = sorted(day for day, v in failed.items() if v)
             if bad:
+                lost = [self.deleted(t["Arn"]) for t in self.s.items("events", "list_targets_by_rule", "Targets", Rule=name)]
                 add("EVENTS_FAILED", res, f"{int(sum(failed.values()))} event(s) not delivered on {len(bad)} day(s), "
-                                          f"first {bad[0][:10]}, last {self.ago(bad[-1])}",
+                                          f"first {bad[0][:10]}, last {self.ago(bad[-1])}"
+                                          + "".join(f"; its target {word} {gone} no longer exists" for word, gone, _ in filter(None, lost)),
                     self.stats_cmd("AWS/Events", "FailedInvocations", "Sum", "RuleName", name), days={d[:10] for d in bad})
             observed, why = self.reach(lambda dims, n=name: ("RuleName", n) in dims, "FailedInvocations")
             if live and observed is False:
@@ -1473,12 +1508,13 @@ class Review:
                     add("S3_LIFECYCLE_GAPS", res, "; ".join(gaps), f"aws s3api get-bucket-lifecycle-configuration {self.cli} --bucket {name}")
             state[res["arn"]] = {"live": None, "failing": False, "observed": None}
 
+        self.broken_links(add, state)
         self.low_use(add)
         self.idle_databases(add, state)
         self.capacity_rules(add, state)
         every_alarm = (self.alarms or []) + self.s.items("cloudwatch", "describe_alarms", "CompositeAlarms")
         for topic in sorted({a for alarm in every_alarm for a in alarm.get("AlarmActions", []) if ":sns:" in a}):
-            if self.subscriptions.get(topic, None) is None:
+            if self.subscriptions.get(topic, None) is None and not self.deleted(topic):
                 res = self.resources.get(topic) or {"arn": topic, "type": "topic", "name": topic.rsplit(":", 1)[-1]}
                 users = sorted(a["AlarmName"] for a in every_alarm if topic in a.get("AlarmActions", []))
                 delivered, failed = self.deliveries(topic.rsplit(":", 1)[-1])
@@ -1501,6 +1537,27 @@ class Review:
         if not any(r.get("AbortIncompleteMultipartUpload") for r in rules):
             gaps.append("no rule aborts unfinished multipart uploads")
         return gaps
+
+    def broken_links(self, add, state):
+        """Resources that still send to, or read from, something deleted: one finding each, whatever the number of links."""
+        # shortcut: a pipe with a deleted end is not judged, its edge does not name the pipe
+        schedules = {f"schedule:{s['Name']}": {"arn": s["Arn"], "type": "schedule", "name": s["Name"]}
+                     for s in self.s.items("scheduler", "list_schedules", "Schedules") if s.get("Arn") and s.get("State") != "DISABLED"}
+        alarms = {a["AlarmArn"]: {"arn": a["AlarmArn"], "type": "alarm", "name": a["AlarmName"]}
+                  for a in self.alarms or [] if a.get("ActionsEnabled", True)}
+        links = [(schedules.get(src) or alarms.get(src) or self.resources.get(src), LINK_VERBS[kind], dst)
+                 for src, dst, kind in self.edges if kind in LINK_VERBS]
+        links += [(self.resources.get(self.by_arn(m.get("FunctionArn"))), "reads", m.get("EventSourceArn"))
+                  for m in self.s.items("lambda", "list_event_source_mappings", "EventSourceMappings") if m.get("State") != "Disabled"]
+        broken = {}
+        for res, verb, target in links:
+            gone = self.deleted(target)
+            if (gone and res and not self.managed(res) and not state.get(res["arn"], {}).get("idle")
+                    and not (res["type"] == "event_rule" and res["raw"].get("State") != "ENABLED")):
+                word, name, command = gone
+                broken.setdefault(res["arn"], (res, {}))[1][f"{verb} {word} {name}, which no longer exists"] = command
+        for res, found in broken.values():
+            add("LINK_BROKEN", res, "; ".join(sorted(found)), found[min(found)])
 
     def low_use(self, add):
         """Running instances under Trusted Advisor's limits, priced like it: for the share of days they were barely used."""
@@ -1666,6 +1723,8 @@ class Review:
 
     def listed(self, service, operation):
         """The names a listing holds, in the form alarm dimensions use."""
+        if (service, operation) in self.listings:
+            return self.listings[service, operation]
         pick = {("ec2", "describe_instances"): ("Reservations", lambda r: [i["InstanceId"] for i in r["Instances"]]),
                 ("lambda", "list_functions"): ("Functions", lambda i: [i["FunctionName"]]),
                 ("sqs", "list_queues"): ("QueueUrls", lambda u: [u.rsplit("/", 1)[-1]]),
@@ -1682,6 +1741,7 @@ class Review:
         found = {n for item in self.s.items(service, operation, key) for n in names(item)}
         if (service, operation) == ("kinesis", "list_streams"):
             found |= {s["StreamName"] for s in self.s.items(service, operation, "StreamSummaries")}
+        self.listings[service, operation] = found
         return found
 
     def by_type(self, kind):
@@ -1782,6 +1842,7 @@ RULE_READERS["LAMBDA_ASYNC_FAILURE"] = {"events", "scheduler", "s3", "sns"}
 # Whether a queue is a dead-letter queue, and so which rules judge it, is read from what sends its failures there.
 for _rule in ("SQS_DLQ", "SQS_NOT_OBSERVED", "DLQ_NOT_OBSERVED", "DLQ_HAS_MESSAGES"):
     RULE_READERS[_rule] = RULE_READERS.get(_rule, set()) | {"lambda", "events"}
+RULE_READERS["LINK_BROKEN"] = {listing[0] for _, listing, _ in LINK_TARGETS.values()}
 RULE_READERS["ELB_NO_TARGETS"] = {"elbv2"}
 INSTANCE_USE = "AWS/EC2"  # not a service: whether the snapshot holds instance metrics, which older collectors never asked for
 RULE_READERS["EC2_LOW_USE"] = {INSTANCE_USE}
@@ -2467,13 +2528,13 @@ def compare(before, now):
             return "unchecked", "not readable this time" + (f": {', '.join(unreadable)}" if unreadable else "")
         if idle or not same_access(services(rule, arn)):  # found then, perhaps, only for what could not be read
             return "uncompared", ""
-        if rule not in CONFIGURATION | WASTE and before.state.get(arn, {}).get("live") and not now.state.get(arn, {}).get("live"):
+        if rule not in CONFIGURATION | WASTE | {"LINK_BROKEN"} and before.state.get(arn, {}).get("live") and not now.state.get(arn, {}).get("live"):
             return "gone", "no traffic now, which is not a fix"
         if rule in WASTE | USAGE:
             return "gone", "no longer looks unused"
         if rule in render.FAILURES and finding["days"]:  # the others see only the moment of the snapshot
             return "gone", f"no failure in the last {now.snapshot.data.get('window_days', 90)} days"
-        if rule in CONFIGURATION or rule.endswith("_NOT_OBSERVED") or rule == "LAMBDA_ASYNC_FAILURE":
+        if rule in CONFIGURATION or rule.endswith("_NOT_OBSERVED") or rule in ("LAMBDA_ASYNC_FAILURE", "LINK_BROKEN"):
             return "gone", "now passes"
         return "gone", "not seen this time"
 
