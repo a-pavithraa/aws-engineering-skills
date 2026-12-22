@@ -600,7 +600,7 @@ class WasteTest(unittest.TestCase):
         self.assertEqual(14.6, idle["vpce-ssm"]["monthly"])
         self.assertIn("com.amazonaws.us-west-2.ssm: 0 bytes", idle["vpce-ssm"]["detail"])
         self.assertFalse({"arv-nat-busy", "nat-gone", "vpce-s3"} & set(idle))
-        self.assertIn("Idle NAT gateways", render.unused_groups([f for f in review.build(data)["findings"] if f.get("monthly")]))
+        self.assertIn("Idle NAT gateways", render.unused_groups([f for f in review.build(data)["findings"] if f.get("monthly")], "2026-12-05"))
 
     def test_an_api_cache_nothing_hits_is_billed_for_nothing(self):
         data = snapshot("admin")
@@ -1733,6 +1733,19 @@ class SinceLastReviewTest(unittest.TestCase):
                 ids = {html.unescape(i) for i in re.findall(r' id="([^"]+)"', page)}
                 self.assertEqual(set(), {html.unescape(t) for t in re.findall(r'href="#([^"]+)"', page)} - ids)
 
+    def test_what_was_deleted_says_what_it_no_longer_costs(self):
+        def volumes(*states):
+            return [{"Volumes": [{"VolumeId": f"vol-{n}", "State": state, "VolumeType": "gp3", "Size": 100, "Attachments": [],
+                                  "CreateTime": "2026-01-01T00:00:00+00:00"} for n, state in enumerate(states) if state]}]
+        before = inject(snapshot("admin"), "ec2", "describe_volumes", volumes("available", "available", "available", "available"))
+        now = inject(later(snapshot("admin"), 1), "ec2", "describe_volumes", volumes(None, None, "in-use", "available"))
+        report = review.build(now, previous=review.examine(before))
+        whys = {r["name"]: r["why"] for r in report["changes"]["gone"] if r["type"] == "volume"}
+        self.assertEqual({"vol-0": "deleted", "vol-1": "deleted", "vol-2": "no longer looks unused"}, whys)
+        said = "Deleted since then: Unattached EBS volumes 2 ($16.00). At list price, about $16.00 a month less."
+        self.assertIn(said, render.page(report))  # an attached volume is still paid for
+        self.assertIn(said, render.summary(report))
+
     def test_a_team_sees_its_own_changes_and_nobody_elses(self):
         before, now = snapshot("admin"), later(snapshot("admin"), 1)
         for name in ("arv-desk-api", "arv-failing"):  # one of the team's, one of nobody's
@@ -2346,7 +2359,8 @@ class RenderTest(unittest.TestCase):
             self.assertEqual({v: sum(1 for f in open_ if f[key] == v) for v in {f[key] for f in open_}}, counts, select)
             self.assertEqual(sorted(counts.values(), reverse=True), list(counts.values()))
         self.assertEqual(len(open_), len(re.findall(r'<details class="row fold"[^>]* data-owner="', page)))
-        self.assertNotIn("fix by", page.split('<div class="bulk"', 1)[1].split("</div>", 1)[0])  # bulk only accepts
+        bar = page.split('<div class="bulk" id="bulk"', 1)[1].split("</div>", 1)[0]
+        self.assertEqual(["", "fix by", "accept until", "delete by"], re.findall(r'<option value="([^"]*)">', bar))
 
     def test_each_drawing_has_its_own_arrow(self):
         page = render.page(review.build(snapshot("admin")))
@@ -2411,7 +2425,8 @@ class RenderTest(unittest.TestCase):
         for panel in ("blind", "security"):
             self.assertIn('<a href="#start">Back to Start here</a>', page.split(f'id="{panel}"', 1)[1].split("</section>", 1)[0])
         # copy feedback has its own class: the baseline handler writes to it, and must not overwrite the headline
-        self.assertEqual(2, page.count('<span class="copy-status small" aria-live="polite"></span>'))
+        groups = len({(f["rule"], f["type"]) for f in report["findings"] if f.get("monthly")})  # each saves where it is decided
+        self.assertEqual(2 + groups, page.count('<span class="copy-status small" aria-live="polite"></span>'))
         self.assertNotIn('class="status small"', page)
         self.assertEqual(len(report["findings"]), page.count('<details class="row fold"'))
 
@@ -2510,9 +2525,68 @@ class RenderTest(unittest.TestCase):
     def test_unused_cost_is_grouped_by_kind(self):
         report = review.build(snapshot("admin"))
         priced = [f for f in report["findings"] if f.get("monthly")]
-        html = render.unused_groups(priced)
+        html = render.unused_groups(priced, "2026-12-05")
         self.assertEqual(len({(f["rule"], f["type"]) for f in priced}), html.count('<details class="task fold" id="u-'))
         self.assertIn("Unattached EBS volumes", html)
+
+    def test_each_kind_of_waste_has_one_decision_for_the_group_and_knows_which_were_kept(self):
+        volumes = [{"VolumeId": f"vol-{n}", "State": "available", "VolumeType": "gp3", "Size": 100, "CreateTime": "2026-01-01T00:00:00+00:00"}
+                   for n in range(3)]
+        data = inject(snapshot("admin"), "ec2", "describe_volumes", [{"Volumes": volumes}])
+        kept = next(f for f in review.build(data)["findings"] if f["name"] == "vol-0")
+        entry = {"id": "IDLE", "root": "111122223333:us-west-2", "resource": kept["arn"], "owner": "team-a", "expires": "2099-01-01",
+                 "reason": "accept until: restore test"}
+        page = render.page(review.build(data, [entry]))
+        group = page.split(f'id="u-{render.anchor("IDLEvolume")}"', 1)[1].split("</details>", 1)[0]
+        links = re.findall(r'href="#(f-[^"]+)"', group)
+        self.assertEqual(2, len(links))
+        for link in links:  # the group's decision is written into these rows
+            self.assertIn(f'<details class="row fold" id="{link}" data-id="IDLE"', page)
+        self.assertIn("Apply to all 2", group)
+        self.assertEqual([kept["arn"]], json.loads(html.unescape(re.search(r'data-kept="([^"]*)"', group)[1])))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's group decision")
+    def test_a_group_decision_leaves_individual_ones_alone_whichever_came_first(self):
+        code = "function decideAll(" + render.JS.split("function decideAll(", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        cases = """
+const touched = () => {};
+const row = (owner, decision = 'none') => { const parts = {select: {value: ''}, 'input.until': {value: ''}, 'input.note': {value: ''},
+  'input.owner': {value: owner, defaultValue: owner}}; return {before(){}, dataset: {decision}, querySelector: s => parts[s], parts}; };
+const show = r => [r.parts.select.value, r.parts['input.until'].value, r.parts['input.owner'].value, r.parts['input.note'].value];
+const guessed = row('likely'), unknown = row(''), planned = row('team-p', 'planned'), expired = row('team-e', 'expired'), own = row('likely');
+own.parts.select.value = 'accept until'; own.parts['input.until'].value = '2027-09-01'; own.parts['input.owner'].value = 'team-o';
+const all = [guessed, unknown, planned, expired, own], seen = [];
+const decide = (...choice) => seen.push([decideAll(all, ...choice), all.map(show)]);
+decide('delete by', '2027-01-31', '', 'OPS-1', true);
+decide('delete by', '2027-02-28', 'team-a', '', true);   // again: only what the group itself filled is replaced
+delete guessed.unfilled; guessed.parts.select.value = 'fix by';  // now edited by hand
+decide('accept until', '2027-03-31', 'team-b', '', true);
+const bar = row('likely'); decideAll([bar], 'fix by', '2027-01-31', 'team-a', '', false);
+console.log(JSON.stringify([seen, show(bar)]));
+"""
+        out = subprocess.run(["node", "-e", code + cases], capture_output=True, text=True)
+        self.assertEqual(0, out.returncode, out.stderr)
+        (first, again, last), bar = json.loads(out.stdout)
+        planned, own = ["", "", "team-p", ""], ["accept until", "2027-09-01", "team-o", ""]
+        self.assertEqual([{"set": 2, "kept": 2, "ownerless": 1},
+                          [["delete by", "2027-01-31", "likely", "OPS-1"], ["", "", "", ""], planned,
+                           ["delete by", "2027-01-31", "team-e", "OPS-1"], own]], first)
+        self.assertEqual([{"set": 3, "kept": 2, "ownerless": 0},
+                          [["delete by", "2027-02-28", "team-a", ""], ["delete by", "2027-02-28", "team-a", ""], planned,
+                           ["delete by", "2027-02-28", "team-a", ""], own]], again)
+        self.assertEqual({"set": 2, "kept": 3, "ownerless": 0}, last[0])
+        self.assertEqual(["fix by", "2027-02-28", "team-a", ""], last[1][0])
+        self.assertEqual("likely", bar[2])  # the All findings bar fills an owner only where there is none
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's group progress")
+    def test_a_group_counts_drafts_and_saved_decisions(self):
+        code = "function progress(" + render.JS.split("function progress(", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        cases = """
+console.log(JSON.stringify([progress(['', ''], 0), progress(['delete by', 'delete by', 'accept until', 'fix by', ''], 2), progress(['delete by'], 0)]));
+"""
+        out = subprocess.run(["node", "-e", code + cases], capture_output=True, text=True)
+        self.assertEqual(0, out.returncode, out.stderr)
+        self.assertEqual(["", "2 to delete, 1 to fix, 1 kept, 1 undecided; 2 not saved yet", "1 to delete"], json.loads(out.stdout))
 
     def test_each_workload_says_why_its_resources_belong_together(self):
         report = review.build(snapshot("admin"))

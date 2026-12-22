@@ -2540,8 +2540,8 @@ def compare(before, now):
 
     def row(finding, why):
         title = IDLE_TITLES.get(finding["type"]) if finding["rule"] == "IDLE" else None
-        return {"id": finding_id(finding), "rule": finding["rule"], "arn": finding["arn"], "name": finding["name"],
-                "title": title or RULES[finding["rule"]][0], "why": why}
+        return {"id": finding_id(finding), "rule": finding["rule"], "arn": finding["arn"], "name": finding["name"], "type": finding["type"],
+                "monthly": finding["monthly"], "title": title or RULES[finding["rule"]][0], "why": why}
 
     def unalerted(examined):
         """Resource -> the failure that puts it in tier 1 (its missing alarm, when no failure rule names it)."""
