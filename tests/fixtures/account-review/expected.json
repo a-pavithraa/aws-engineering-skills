@@ -56,6 +56,9 @@
       ["IDLE", "arv-orphan", 5],
       ["IDLE", "arv-idle-queue", 5],
       ["IDLE", "arv-desk-legacy", 5],
+      ["IDLE", "arv-lb-idle", 5],
+      ["IDLE", "arv-idle-volume", 5],
+      ["IDLE", "arv-idle-eip", 5],
       ["APIGW_5XX", "arv-http-api", 1],
       ["APIGW_NOT_OBSERVED", "arv-http-api", 1]
     ],
@@ -65,11 +68,14 @@
       ["IDLE", "arv-orphan", 0],
       ["IDLE", "arv-idle-queue", 0],
       ["IDLE", "arv-desk-legacy", 0],
+      ["IDLE", "arv-lb-idle", 0],
+      ["IDLE", "arv-idle-volume", 0],
+      ["IDLE", "arv-idle-eip", 0],
       ["IDLE", "arv-stack-queue", 0],
       ["IDLE", "arv-desk-stack-queue", 0],
       ["SQS_DLQ", "arv-idle-queue", 4],
       ["SQS_DLQ", "arv-desk-legacy", 4]
     ],
-    "why": "Subscriptions are denied, so the dead topic is UNVERIFIED instead of a finding. CloudFormation is denied, so a quiet function or queue may still belong to a stack (CloudFormation does not tag SQS queues): its IDLE is UNVERIFIED with no deletion advice, and its configuration checks, such as a missing DLQ, still run. API Gateway is denied, so the failing HTTP API is not reviewed."
+    "why": "Subscriptions are denied, so the dead topic is UNVERIFIED instead of a finding. CloudFormation is denied, so a quiet function, queue or load balancer, or an unattached volume or address, may still belong to a stack (CloudFormation does not tag SQS queues): its IDLE is UNVERIFIED with no deletion advice, and its configuration checks, such as a missing DLQ, still run. API Gateway is denied, so the failing HTTP API is not reviewed."
   }
 }

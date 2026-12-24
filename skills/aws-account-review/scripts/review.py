@@ -98,6 +98,7 @@ SHARD_BYTES_DAY = 1024 * 1024 * 86400  # 1 MiB/s written per shard
 ALARM_PRICE_MONTH = {"standard": 0.10, "high": 0.30}  # per metric the alarm reads
 CAPACITY_UNUSED = 0.20  # tables and streams whose busiest day averaged less than this share of what is provisioned
 LOW_USE_DAYS, LOW_USE_OF, LOW_USE_CPU, LOW_USE_BYTES = 4, 14, 10, 5e6  # Trusted Advisor 'Low utilization Amazon EC2 instances'
+LOW_USE_METRICS = (("CPUUtilization", "Average"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum"))
 MIN_MONTHLY = 1.0       # waste below this a month is not worth a finding
 ASYNC_PRINCIPALS = {"events.amazonaws.com", "s3.amazonaws.com", "sns.amazonaws.com", "iot.amazonaws.com",
                     "logs.amazonaws.com", "ses.amazonaws.com", "config.amazonaws.com"}
@@ -168,7 +169,8 @@ RULES = {
     "ELB_NO_TARGETS": ("Load balancer with nothing behind it", "No target registered: it answers every request with 503 and "
                        "is billed by the hour. Usually an environment that was scaled down or abandoned.", "", "",
                        "Confirm with the owner, then delete it, or register the targets it should serve. If it "
-                       "still receives requests, find what calls it first."),
+                       "still receives requests, find what calls it first. If a CloudFormation stack made it, change "
+                       "the stack's template instead."),
     "EVENTS_FAILED": ("Rule failed to deliver events", "EventBridge gave up on these events after retries: the target "
                       "never ran for them.", "", "", "Read the rule's targets and their permissions; add a dead-letter "
                       "queue to keep what fails."),
@@ -231,16 +233,20 @@ RULES = {
                               "Reduce the shard count (update-shard-count) to what the busiest day needs, or delete the "
                               "stream if nothing writes to it."),
     "ALARM_ORPHANED": ("Alarm on a resource that no longer exists", "It can never fire, and is billed every month.", "", "",
-                       "Confirm the resource is gone, then delete the alarm (delete-alarms)."),
+                       "Confirm the resource is gone, then delete the alarm (delete-alarms), in the stack's template if "
+                       "a CloudFormation stack made it."),
     "EC2_LOW_USE": ("Running instance barely used", "At most 10 % CPU and 5 MB of network traffic on 4 or more of the last 14 "
                     "days, and billed by the hour. Trusted Advisor 'Low utilization Amazon EC2 instances'.", "", "",
                     "Ask its users what it does: CPU and network do not show memory, GPU or standby use. Then stop it, "
                     "schedule it or choose a smaller type."),
     "TAG_MISSING": ("Linked to the scope, but untagged", "Tag-based reports, cost allocation and access policies miss it.",
                     "", "", "Add the scope's tag, so the next scoped review and the bill find it without the link."),
-    "IDLE": ("Idle", "No traffic in the window, no trigger, no stack, not AWS-created.", "", "",
-             "Confirm with the owner, then delete (export data first)."),
+    "IDLE": ("Idle", "No traffic in the window, no trigger, not AWS-created.", "", "",
+             "Confirm with the owner, then delete (export data first). If a CloudFormation stack made it, remove it from "
+             "the stack's template instead."),
 }
+IDLE_UNVERIFIED_FIX = ("Do not delete it yet. Ask the owner whether a CloudFormation stack made it, or let this caller read "
+                       "CloudFormation and review again.")
 RULE_ORDER = {rule: index for index, rule in enumerate(RULES)}
 # What "idle" means for each kind of resource, as the finding's title; the rule stays IDLE for baselines and filters.
 IDLE_TITLES = {"function": "Function not invoked in the window", "queue": "Queue with no messages in the window",
@@ -741,7 +747,8 @@ class Review:
         stacks = {arn: t["aws:cloudformation:stack-name"] for arn, t in self.tags.items() if t.get("aws:cloudformation:stack-name")}
         keys = {}
         for res in self.resources.values():
-            for key in (res["arn"], res["name"], res["raw"].get("QueueUrl")):
+            ec2_id = res["arn"].rsplit("/", 1)[-1] if ":ec2:" in res["arn"] else ""  # its name is a tag, which no stack lists
+            for key in (res["arn"], res["name"], res["raw"].get("QueueUrl"), ec2_id, res["raw"].get("PublicIp")):
                 if key:
                     keys.setdefault(key, res["arn"])
         for call in self.s.find("cloudformation", "list_stack_resources"):
@@ -1080,21 +1087,24 @@ class Review:
                              "status": status, "detail": detail, "repro": repro, "days": sorted(days),
                              "monthly": round(monthly, 2), **({"since": since} if since else {})})
 
+        def quiet(res, why, repro, monthly=0.0, since=""):
+            """Idle, unless CloudFormation cannot be read: a stack may still own it, and deleting a stack's resource breaks
+            the stack. Then report the quiet, advise nothing, and return False so the resource's other checks run."""
+            if not stacks_readable and not self.stacks.get(res["arn"]):
+                add("IDLE", res, why.removesuffix(", no stack") + "; whether a CloudFormation stack owns it is unknown "
+                    "(CloudFormation not readable), so it is not a deletion candidate", repro, status="UNVERIFIED",
+                    monthly=monthly, since=since)
+                return False
+            add("IDLE", res, why, repro, monthly=monthly, since=since)
+            state[res["arn"]] = {"idle": True}
+            return True
+
         def idle(res, traffic, why, repro, monthly=0.0):
             if traffic is None or traffic or blind_triggers or self.touching(res["arn"]):
                 return False
             if self.stacks.get(res["arn"]):
                 return False
-            if not stacks_readable:
-                # A stack may still own it, and deleting a stack's resource breaks the stack: report the quiet, advise
-                # nothing, and let the resource's other checks run.
-                add("IDLE", res, why.removesuffix(", no stack") + "; whether a CloudFormation stack owns it is unknown "
-                    "(CloudFormation not readable), so it is not a deletion candidate", repro, status="UNVERIFIED",
-                    monthly=monthly)
-                return False
-            add("IDLE", res, why, repro, monthly=monthly)
-            state[res["arn"]] = {"idle": True}
-            return True
+            return quiet(res, why, repro, monthly)
 
         for res in self.by_type("function"):
             raw, name = res["raw"], res["name"]
@@ -1325,9 +1335,8 @@ class Review:
             cluster = raw.get("clusterArn", "").rsplit("/", 1)[-1]
             describe = f"aws ecs describe-services {self.cli} --cluster {cluster} --services {name}"
             if not raw.get("desiredCount") and not raw.get("runningCount"):
-                add("IDLE", res, "desired and running count 0", f"{describe} --query \"services[].[desiredCount,runningCount]\"")
-                state[res["arn"]] = {"idle": True}
-                continue
+                if quiet(res, "desired and running count 0", f"{describe} --query \"services[].[desiredCount,runningCount]\""):
+                    continue
             live = raw.get("runningCount", 0) > 0
             failing = raw.get("runningCount", 0) < raw.get("desiredCount", 0) or any(
                 d.get("rolloutState") == "FAILED" for d in raw.get("deployments", []))
@@ -1352,12 +1361,11 @@ class Review:
 
         for res in self.by_type("cluster"):
             services = services_by_cluster.get(res["arn"], [])
-            if not any(not state.get(s["arn"], {}).get("idle") for s in services):
+            if not any(s["raw"].get("desiredCount") or s["raw"].get("runningCount") for s in services):
                 # a rule or schedule may run tasks on it without any service
                 if (not self.s.blind("ecs", "describe_services") and not self.touching(res["arn"])
                         and not self.stacks.get(res["arn"])):
-                    add("IDLE", res, "no running service", f"aws ecs list-services {self.cli} --cluster {res['name']}")
-                    state[res["arn"]] = {"idle": True}
+                    quiet(res, "no running service", f"aws ecs list-services {self.cli} --cluster {res['name']}")
                 continue
             settings = {s["name"]: s["value"] for s in res["raw"].get("settings", [])}
             if settings.get("containerInsights") not in ("enabled", "enhanced"):
@@ -1371,10 +1379,9 @@ class Review:
             owner_fn = name.removeprefix("/aws/lambda/") if name.startswith("/aws/lambda/") else None
             describe = f"aws logs describe-log-groups {self.cli} --log-group-name-prefix {name}"
             if owner_fn and owner_fn not in functions and not self.s.blind("lambda", "list_functions"):
-                add("IDLE", res, f"function {owner_fn} no longer exists; {res['raw'].get('storedBytes', 0) / 1e6:.1f} MB stored",
-                    f"aws lambda get-function {self.cli} --function-name {owner_fn}")
-                state[res["arn"]] = {"idle": True}
-                continue
+                if quiet(res, f"function {owner_fn} no longer exists; {res['raw'].get('storedBytes', 0) / 1e6:.1f} MB stored",
+                         f"aws lambda get-function {self.cli} --function-name {owner_fn}"):
+                    continue
             fn_state = state.get(self.arn_of("function", owner_fn), {}) if owner_fn else {}
             if fn_state.get("idle"):
                 state[res["arn"]] = {"idle": True}
@@ -1396,11 +1403,9 @@ class Review:
             used = self.metric(namespace, metric, "Sum", suffix)
             traffic = None if used is None else sum(used)
             repro = self.stats_cmd(namespace, metric, "Sum", "LoadBalancer", suffix)
-            if traffic == 0 and not self.stacks.get(res["arn"]):
-                add("IDLE", res, f"0 bytes processed in {self.s.data.get('window_days', 90)} days; "
-                                 f"about ${LB_PRICE_MONTH:,.2f} a month before traffic",
-                    repro, monthly=LB_PRICE_MONTH)
-                state[res["arn"]] = {"idle": True}
+            unowned = traffic == 0 and not self.stacks.get(res["arn"])
+            if unowned and quiet(res, f"0 bytes processed in {self.s.data.get('window_days', 90)} days; "
+                                      f"about ${LB_PRICE_MONTH:,.2f} a month before traffic", repro, LB_PRICE_MONTH):
                 continue
             groups = [g for g in self.s.items("elbv2", "describe_target_groups", "TargetGroups") if res["arn"] in g.get("LoadBalancerArns", [])]
             health = [h["TargetHealth"]["State"] for g in groups
@@ -1410,7 +1415,7 @@ class Review:
             if failing:
                 add("ELB_NO_HEALTHY_TARGET", res, f"{len(health)} target(s), none healthy ({', '.join(sorted(set(health)))})",
                     f"aws elbv2 describe-target-health {self.cli} --target-group-arn {groups[0]['TargetGroupArn']}")
-            elif readable and not health:
+            elif readable and not health and not unowned:  # reported as quiet above; this rule would advise deleting it
                 answered = (f"still receives requests ({traffic / 1e6:,.1f} MB answered with errors in "
                             f"{self.s.data.get('window_days', 90)} days): find what calls it before deleting; "
                             if traffic else "")
@@ -1432,12 +1437,15 @@ class Review:
             requests, registered = sum(map(sum, counts)), res["raw"].get("Instances", [])
             if requests and registered:
                 continue
-            add("ELB_NO_TARGETS" if requests else "IDLE", res,
-                (f"no instance registered; still receives requests ({requests:,.0f} in {window} days): find what calls it "
-                 "before deleting" if requests else f"no requests or connections in {window} days; "
-                 f"{plural(len(registered), 'instance')} registered") + f"; about ${CLASSIC_LB_PRICE_MONTH:,.2f} a month",
-                self.stats_cmd("AWS/ELB", "RequestCount", "Sum", "LoadBalancerName", name), monthly=CLASSIC_LB_PRICE_MONTH)
-            state[res["arn"]] = {"idle": True}
+            price = f"; about ${CLASSIC_LB_PRICE_MONTH:,.2f} a month"
+            repro = self.stats_cmd("AWS/ELB", "RequestCount", "Sum", "LoadBalancerName", name)
+            if requests:
+                add("ELB_NO_TARGETS", res, f"no instance registered; still receives requests ({requests:,.0f} in {window} days): "
+                                           f"find what calls it before deleting{price}", repro, monthly=CLASSIC_LB_PRICE_MONTH)
+                state[res["arn"]] = {"idle": True}
+            else:
+                quiet(res, f"no requests or connections in {window} days; {plural(len(registered), 'instance')} registered{price}",
+                      repro, CLASSIC_LB_PRICE_MONTH)
 
         stopped_before = self.s.collected_at - timedelta(days=STOPPED_DAYS)
         volumes = {r["raw"]["VolumeId"]: r["raw"] for r in self.by_type("volume")}
@@ -1452,47 +1460,42 @@ class Review:
             disks = [volumes.get(m.get("Ebs", {}).get("VolumeId"), {}) for m in raw.get("BlockDeviceMappings", [])]
             size = sum(d.get("Size", 0) for d in disks)
             monthly = sum(map(volume_cost, disks))
-            add("IDLE", res, f"stopped since {when:%Y-%m-%d}; its {size} GB of EBS volumes are still billed, "
-                             f"about ${monthly:,.2f} a month", f"aws ec2 describe-instances {self.cli} --instance-ids {raw['InstanceId']} "
-                             '--query "Reservations[].Instances[].[State.Name,StateTransitionReason]"', monthly=monthly,
-                since=f"stopped {when:%Y-%m-%d}")
-            state[res["arn"]] = {"idle": True}
+            quiet(res, f"stopped since {when:%Y-%m-%d}; its {size} GB of EBS volumes are still billed, "
+                       f"about ${monthly:,.2f} a month", f"aws ec2 describe-instances {self.cli} --instance-ids {raw['InstanceId']} "
+                       '--query "Reservations[].Instances[].[State.Name,StateTransitionReason]"', monthly,
+                  since=f"stopped {when:%Y-%m-%d}")
         for res in self.by_type("volume"):
             raw = res["raw"]
             if raw.get("State") == "available":
                 monthly = volume_cost(raw)
                 iops = f" with {raw['Iops']:,} IOPS" if raw.get("VolumeType") in IOPS_PRICE_MONTH and raw.get("Iops") else ""
-                add("IDLE", res, f"not attached to any instance; {raw.get('Size')} GB {raw.get('VolumeType')}{iops}, about ${monthly:,.2f} a month",
-                    f"aws ec2 describe-volumes {self.cli} --volume-ids {raw['VolumeId']} --query \"Volumes[].[State,Size,CreateTime]\"",
-                    monthly=monthly)
-                state[res["arn"]] = {"idle": True}
+                quiet(res, f"not attached to any instance; {raw.get('Size')} GB {raw.get('VolumeType')}{iops}, about ${monthly:,.2f} a month",
+                      f"aws ec2 describe-volumes {self.cli} --volume-ids {raw['VolumeId']} --query \"Volumes[].[State,Size,CreateTime]\"",
+                      monthly)
         for res in self.by_type("address"):
             raw = res["raw"]
             holder = stopped.get(raw.get("InstanceId"))
             if holder or not raw.get("AssociationId"):
-                add("IDLE", res, f"{f'attached to {holder}' if holder else 'not associated with anything'}; about ${EIP_PRICE_MONTH:,.2f} a month",
-                    f"aws ec2 describe-addresses {self.cli} --allocation-ids {raw['AllocationId']}", monthly=EIP_PRICE_MONTH)
-                state[res["arn"]] = {"idle": True}
+                quiet(res, f"{f'attached to {holder}' if holder else 'not associated with anything'}; about ${EIP_PRICE_MONTH:,.2f} a month",
+                      f"aws ec2 describe-addresses {self.cli} --allocation-ids {raw['AllocationId']}", EIP_PRICE_MONTH)
 
         for res in self.by_type("nat_gateway"):
             gateway = res["raw"]["NatGatewayId"]
             sent = self.metric("AWS/NATGateway", "BytesOutToDestination", "Sum", gateway)
             if sent is not None and not sum(sent) and not self.stacks.get(res["arn"]):
-                add("IDLE", res, f"0 bytes sent in {self.s.data.get('window_days', 90)} days; about ${NAT_PRICE_MONTH:,.2f} a month "
-                                 "before data", self.stats_cmd("AWS/NATGateway", "BytesOutToDestination", "Sum", "NatGatewayId", gateway),
-                    monthly=NAT_PRICE_MONTH)
-                state[res["arn"]] = {"idle": True}
+                quiet(res, f"0 bytes sent in {self.s.data.get('window_days', 90)} days; about ${NAT_PRICE_MONTH:,.2f} a month "
+                           "before data", self.stats_cmd("AWS/NATGateway", "BytesOutToDestination", "Sum", "NatGatewayId", gateway),
+                      NAT_PRICE_MONTH)
         for res in self.by_type("vpc_endpoint"):
             raw = res["raw"]
             used = self.metric("AWS/PrivateLinkEndpoints", "BytesProcessed", "Sum", raw["VpcEndpointId"])
             if used is not None and not sum(used) and not self.stacks.get(res["arn"]):
                 zones = max(len(raw.get("SubnetIds", [])), 1)
                 monthly = zones * ENDPOINT_PRICE_AZ_MONTH
-                add("IDLE", res, f"{raw.get('ServiceName')}: 0 bytes in {self.s.data.get('window_days', 90)} days; "
-                                 f"{plural(zones, 'Availability Zone')}, about ${monthly:,.2f} a month",
-                    f"aws ec2 describe-vpc-endpoints {self.cli} --vpc-endpoint-ids {raw['VpcEndpointId']} "
-                    '--query "VpcEndpoints[].[ServiceName,SubnetIds,CreationTimestamp]"', monthly=monthly)
-                state[res["arn"]] = {"idle": True}
+                quiet(res, f"{raw.get('ServiceName')}: 0 bytes in {self.s.data.get('window_days', 90)} days; "
+                           f"{plural(zones, 'Availability Zone')}, about ${monthly:,.2f} a month",
+                      f"aws ec2 describe-vpc-endpoints {self.cli} --vpc-endpoint-ids {raw['VpcEndpointId']} "
+                      '--query "VpcEndpoints[].[ServiceName,SubnetIds,CreationTimestamp]"', monthly)
 
         for res in self.by_type("bucket"):
             name = res["name"]
@@ -1510,7 +1513,7 @@ class Review:
 
         self.broken_links(add, state)
         self.low_use(add)
-        self.idle_databases(add, state)
+        self.idle_databases(quiet)
         self.capacity_rules(add, state)
         every_alarm = (self.alarms or []) + self.s.items("cloudwatch", "describe_alarms", "CompositeAlarms")
         for topic in sorted({a for alarm in every_alarm for a in alarm.get("AlarmActions", []) if ":sns:" in a}):
@@ -1568,7 +1571,7 @@ class Review:
             if raw.get("State", {}).get("Name") != "running":
                 continue
             cpu, received, sent = ({day[:10]: value for day, value in (self.daily("AWS/EC2", metric, stat, key) or {}).items()}
-                                   for metric, stat in (("CPUUtilization", "Average"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum")))
+                                   for metric, stat in LOW_USE_METRICS)
             quiet = [day for day in cpu if since <= day < until and day in received and day in sent
                      and cpu[day] <= LOW_USE_CPU and received[day] + sent[day] <= LOW_USE_BYTES]
             if len(quiet) < LOW_USE_DAYS:
@@ -1579,7 +1582,7 @@ class Review:
                                     f"{len(quiet)} of the last {LOW_USE_OF} days{price}",
                 self.stats_cmd("AWS/EC2", "CPUUtilization", "Average", "InstanceId", key), monthly=(cost or 0.0) * len(quiet) / LOW_USE_OF)
 
-    def idle_databases(self, add, state):
+    def idle_databases(self, quiet):
         for res in self.by_type("database"):
             raw, name = res["raw"], res["name"]
             compute, storage = database_cost(raw)
@@ -1589,11 +1592,10 @@ class Review:
             repro = self.stats_cmd("AWS/RDS", "DatabaseConnections", "Maximum", "DBInstanceIdentifier", name)
             if raw.get("DBInstanceStatus") == "stopped":
                 again = str(raw.get("AutomaticRestartTime") or "")[:10]
-                add("IDLE", res, f"stopped; its {raw.get('AllocatedStorage', 0)} GB of storage is still billed, about ${storage:,.2f} a month, "
-                                 f"and RDS starts it again after 7 days{f' ({again})' if again else ''}{role}",
-                    f"aws rds describe-db-instances {self.cli} --db-instance-identifier {name} "
-                    '--query "DBInstances[].[DBInstanceStatus,AutomaticRestartTime,AllocatedStorage]"', monthly=storage)
-                state[res["arn"]] = {"idle": True}
+                quiet(res, f"stopped; its {raw.get('AllocatedStorage', 0)} GB of storage is still billed, about ${storage:,.2f} a month, "
+                           f"and RDS starts it again after 7 days{f' ({again})' if again else ''}{role}",
+                      f"aws rds describe-db-instances {self.cli} --db-instance-identifier {name} "
+                      '--query "DBInstances[].[DBInstanceStatus,AutomaticRestartTime,AllocatedStorage]"', storage)
                 continue
             today = self.s.today.isoformat()  # the snapshot day is not over
             daily = {day[:10]: value for day, value in (self.daily("AWS/RDS", "DatabaseConnections", "Maximum", name) or {}).items()}
@@ -1604,9 +1606,8 @@ class Review:
             used = [day for day, value in daily.items() if value]
             before = f"last on {max(used)}" if used else f"none in the {len(daily)} days of data"
             price = f"about ${compute + storage:,.2f} a month" if compute else "its price is not in this review's extract"
-            add("IDLE", res, f"{raw.get('Engine')} {raw.get('DBInstanceClass')}{', Multi-AZ' if raw.get('MultiAZ') else ''}: no connection in "
-                             f"the last {DATABASE_IDLE_DAYS} days ({before}); {price}{role}", repro, monthly=(compute or 0.0) + storage)
-            state[res["arn"]] = {"idle": True}
+            quiet(res, f"{raw.get('Engine')} {raw.get('DBInstanceClass')}{', Multi-AZ' if raw.get('MultiAZ') else ''}: no connection in "
+                       f"the last {DATABASE_IDLE_DAYS} days ({before}); {price}{role}", repro, (compute or 0.0) + storage)
 
     def capacity_rules(self, add, state):
         """What is billed by the hour while barely used: stage caches, provisioned tables and shards, duplicate trails, and
@@ -1906,24 +1907,9 @@ def estimate(review):
     snapshots = s.items("ec2", "describe_snapshots", "Snapshots")
     in_image = {b["Ebs"]["SnapshotId"] for image in s.items("ec2", "describe_images", "Images")
                 for b in image.get("BlockDeviceMappings", []) if b.get("Ebs", {}).get("SnapshotId")}
-    latest = {}
-    for snap in snapshots:
-        latest[snap["VolumeId"]] = max(latest.get(snap["VolumeId"], ""), str(snap["StartTime"])[:10])
-    instances = []
-    for res in running:
-        raw, key = res["raw"], res["raw"]["InstanceId"]
-        average, peak = (review.metric("AWS/EC2", "CPUUtilization", stat, key) for stat in ("Average", "Maximum"))
-        cost = instance_cost(raw)
-        backups = [latest.get(b.get("Ebs", {}).get("VolumeId"), "") for b in raw.get("BlockDeviceMappings", [])]
-        instances.append({"name": res["name"], "id": key, "type": raw.get("InstanceType", ""), "usd": cost and round(cost, 2),
-                          "cpu": round(sum(average) / len(average), 1) if average else None,
-                          "peak": round(max(peak), 1) if peak else None,
-                          "alarm": review.reach(lambda dims, i=key: ("InstanceId", i) in dims)[0],
-                          "snapshot": None if s.blind("ec2", "describe_snapshots") or not s.find("ec2", "describe_snapshots")
-                          else max(backups, default="")})
-    instances.sort(key=lambda i: (-(i["usd"] or 0), i["name"], i["id"]))
-    unpriced = sum(1 for i in instances if not i["usd"])
-    row("EC2 instances running", [i["usd"] or 0 for i in instances],
+    instances = [instance_cost(r["raw"]) for r in running]
+    unpriced = sum(1 for cost in instances if not cost)
+    row("EC2 instances running", [cost or 0 for cost in instances],
         "on demand" + (f"; {unpriced} not priced (Spot, a licence such as SQL Server, or a snapshot from an older collector)" if unpriced else ""))
     databases = [r["raw"] for r in review.by_type("database")]
     priced = [(0.0 if d.get("DBInstanceStatus") == "stopped" else database_cost(d)[0], database_cost(d)[1]) for d in databases]
@@ -1981,7 +1967,8 @@ def estimate(review):
         ("EC2 instances", "ec2", "describe_instances"), ("EBS volumes", "ec2", "describe_volumes"),
         ("RDS databases", "rds", "describe_db_instances"), ("load balancers", "elbv2", "describe_load_balancers"))
         if not any(c["status"] == "ok" for c in s.find(service, operation))]
-    return {"rows": rows, "unread": unread, "total": round(sum(r["usd"] for r in rows), 2), "instances": instances, "read": EC2_PRICES["read"],
+    use_unread = sum(1 for r in running if not all(review.daily("AWS/EC2", metric, stat, r["raw"]["InstanceId"]) for metric, stat in LOW_USE_METRICS))
+    return {"rows": rows, "unread": unread, "use_unread": use_unread, "total": round(sum(r["usd"] for r in rows), 2), "read": EC2_PRICES["read"],
             "region": EC2_PRICES["region"]}
 
 
@@ -2637,6 +2624,8 @@ def build(data, entries=(), prowler=None, notes=(), scope=None, brief=None, prev
         title, why, control, harness, fix = RULES[finding["rule"]]
         if finding["rule"] == "IDLE":
             title = IDLE_TITLES.get(finding["type"], title)
+            if finding["status"] == "UNVERIFIED":
+                fix = IDLE_UNVERIFIED_FIX
         practice = WELL_ARCHITECTED["rules"].get(finding["rule"])
         finding.update({"title": title, "why": why, "control": control, "harness": harness, "fix": fix,
                         "practice": practice and {"id": practice, **WELL_ARCHITECTED["practices"][practice]}})

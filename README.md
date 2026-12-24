@@ -118,9 +118,9 @@ Check whether each live resource keeps logs, has an alarm for the relevant failu
 
 ### Potential savings
 
-The demo estimates about $49 per month for potentially unused resources. Review the evidence with each owner before making changes. The demo excludes actual billing data.
+The demo estimates about $29 per month for potentially unused resources. It leaves out three more, about $20 per month, that a CloudFormation stack may own. Review the evidence with each owner before making changes. The demo excludes actual billing data.
 
-![Estimated monthly costs for empty and idle load balancers, provisioned concurrency and unused Elastic IPs](docs/screenshots/account-review/06-cost.png)
+![Estimated monthly costs for an empty load balancer and provisioned concurrency, with three unused resources left out because a stack may own them](docs/screenshots/account-review/06-cost.png)
 
 <details>
 <summary>To do: one task per kind of problem, and how to prevent the next one</summary>
