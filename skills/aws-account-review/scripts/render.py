@@ -72,6 +72,7 @@ ACTIONS = {
     "S3_LIFECYCLE_GAPS": "Expire old versions and unfinished uploads",
     "LAMBDA_TRACING": "Turn on tracing",
     "IDLE": "Confirm and delete idle resources",
+    "IDLE_UNVERIFIED": "Check stack ownership before deleting anything",
     "ALARM_TOPIC_UNVERIFIED": "Ask who receives these alarm topics",
     "TAG_MISSING": "Tag the resources that belong to this scope",
 }
@@ -115,6 +116,7 @@ h1{font:600 clamp(24px,2.6vw,30px)/1.15 var(--head);letter-spacing:-.005em;margi
 .status button[data-tier]{border:0;background:none;padding:0;font:inherit;color:var(--ink);cursor:pointer;display:inline-flex;gap:8px;
 align-items:baseline;text-align:left}.status button[data-tier] .sw{flex:none;align-self:center}
 .status a{color:var(--ink);display:inline-flex;gap:8px;align-items:baseline}.status a .sw{flex:none;align-self:center}
+.as-link{border:0;background:none;padding:0;color:var(--act);text-decoration:underline}
 .status button[data-tier]:hover{text-decoration:underline}.status button[data-tier="1"]{font-weight:600}.status-detail{margin:4px 0 0}
 .brief p.uncited{max-width:none;margin:4px 0 10px;padding:8px 14px;border-left:3px solid var(--t1);background:var(--sheet)}
 #findings .triage{margin-bottom:14px}.views{margin:4px 0 12px}.views b{font-weight:600}.lower{margin:14px 0 4px;color:var(--muted)}.lower b{color:var(--ink)}
@@ -937,7 +939,7 @@ def anchor(text):
 
 
 def dot(tier):
-    label = TIERS[tier][0] if tier in TIERS else "Nothing to fix"
+    label = TIERS[tier][0] if tier in TIERS else "No open finding"
     return f'<span class="dot {tier_class(tier)}" role="img" aria-label="{esc(label)}" title="{esc(label)}"></span>'
 
 
@@ -1182,8 +1184,8 @@ def analysis(group, rules):
 def first_step(group):
     first = group["first"]
     if not first:
-        return '<p class="small">Nothing to fix here.</p>'
-    title = ACTIONS.get(first["rule"], first["title"])
+        return '<p class="small">No open finding here.</p>'
+    title = ACTIONS.get(task_of(first), first["title"])
     return (f'<div class="first-step" data-finding="{esc(first["rule"] + " " + first["arn"])}"><p><b>Start with:</b> '
             f'{esc(title)} on <a href="#f-{esc(anchor(first["rule"] + first["arn"]))}">{esc(first["name"])}</a>: '
             f'{esc(first["detail"])}.</p>'
@@ -1209,7 +1211,7 @@ def tally(by_tier):
     dots = "".join(f'<i style="background:var(--t{t})" title="{esc(TIERS[t][0])}"></i>' * min(n, 12)
                    + (f'<span class="small">+{n - 12}</span>' if n > 12 else "")
                    for t in ORDER for n in [by_tier.get(t, by_tier.get(str(t), 0))] if n)
-    return f'<span class="tally">{dots}</span>' if dots else '<span class="small">nothing to fix</span>'
+    return f'<span class="tally">{dots}</span>' if dots else '<span class="small">no open finding</span>'
 
 
 # ---------- panels ----------
@@ -1352,10 +1354,60 @@ def summary_table(open_, report, counts):
             f'<th class="num">Findings</th><th>What it means</th></tr></thead><tbody>{rows}</tbody></table>')
 
 
+def task_of(f):
+    """A quiet resource whose stack is unknown gets a task of its own: "delete" must never cover it."""
+    return "IDLE_UNVERIFIED" if f["rule"] == "IDLE" and f["tier"] == 0 else f["rule"]
+
+
+def wasted(findings):
+    """Priced as waste. What a stack may own is not: a total or a group decision must not treat it as deletable."""
+    return [f for f in findings if f.get("monthly") and f["status"] != "UNVERIFIED"]
+
+
+def maybe_owned(open_):
+    """What `wasted` leaves out, in one sentence, so the money is not silently gone."""
+    items = [f for f in open_ if f.get("monthly") and f["status"] == "UNVERIFIED"]
+    return (f"{plural(len(items), 'unused resource')}, {money(sum(f['monthly'] for f in items))} a month, may belong to a "
+            "CloudFormation stack") if items else ""
+
+
+def unalerted(open_):
+    """One finding per resource failing with nobody alerted, latest first: its latest failure, not the missing alarm."""
+    tier1 = {}
+    for f in sorted((f for f in open_ if f["tier"] == 1), key=lambda f: (f["rule"] in FAILURES, f["last_seen"]), reverse=True):
+        tier1.setdefault(f["arn"], f)
+    return sorted(sorted(tier1.values(), key=lambda f: f["name"]), key=lambda f: f["last_seen"], reverse=True)
+
+
+def failed(f, today):
+    """The failure in one line; when it was accepted and only the missing alarm is open, that instead."""
+    if f["rule"] not in FAILURES:
+        return f"{f['name']} has no working alarm"
+    return f"{f['name']} {VERBS.get(f['rule'], 'failed')}" + (f" on {short(f['last_seen'], today)}" if f["last_seen"] else "")
+
+
+FIRST_STEPS = 5
+
+
+def first_steps(open_, today):
+    """(what, link, why, finding): each unalerted failure by name, then tasks for what is left."""
+    failing = unalerted(open_)
+    named = {f["arn"] for f in failing}
+    steps = [(failed(f, today), f"f-{anchor(f['rule'] + f['arn'])}", f"{re.split('; |, first ', f['detail'])[0]}; nobody is alerted. Likely owner {f['owner']}", f)
+             for f in failing]
+    tasks = dict(actions(open_))
+    for rule, left in actions([f for f in open_ if f["arn"] not in named]):
+        items = tasks[rule]  # the link opens the whole task, so count that
+        owners = sorted({f["owner"] for f in items})
+        steps.append((ACTIONS.get(rule, rule), f"a-{anchor(rule)}", f"{plural(len(items), 'resource')}; owners "
+                      + ", ".join(owners[:3]) + (" and others" if len(owners) > 3 else ""), left[0]))
+    return steps[:FIRST_STEPS]
+
+
 def actions(open_):
     by_rule = {}
     for f in open_:
-        by_rule.setdefault(f["rule"], []).append(f)
+        by_rule.setdefault(task_of(f), []).append(f)
     rank = {t: i for i, t in enumerate(ORDER)}
     return sorted(by_rule.items(), key=lambda kv: (min(rank[f["tier"]] for f in kv[1]), list(ACTIONS).index(kv[0])
                                                   if kv[0] in ACTIONS else 99))
@@ -1460,7 +1512,7 @@ def lower_priority(open_):
     counts = [(n, TIERS[t][0].lower()) for t in (4, 5, 0) for n in [sum(1 for f in open_ if f["tier"] == t)] if n]
     if not counts:
         return ""
-    paid = sum(f.get("monthly") or 0 for f in open_)
+    paid = sum(f["monthly"] for f in wasted(open_))
     return (f'<p class="lower"><b>Lower priority:</b> {", ".join(f"{n} {label}" for n, label in counts)}'
             f'{f"; about {money(paid)} a month paid for what may be unused" if paid else ""}. '
             '<a href="#cost">Cost</a> · <a href="#findings">All findings</a></p>')
@@ -1546,20 +1598,15 @@ def changes_summary(report):
 
 def overview(open_, report, todo, workloads):
     first = "".join(
-        f'<li data-finding="{esc(items[0]["rule"] + " " + items[0]["arn"])}"><div><a href="#a-{esc(anchor(rule))}">{esc(ACTIONS.get(rule, rule))}</a>'
-        f'<div class="small">{plural(len(items), "resource")}, '
-        f'{esc(", ".join(sorted({f["owner"] for f in items})[:3]))}{" and others" if len({f["owner"] for f in items}) > 3 else ""}'
-        f'</div></div></li>'
-        for rule, items in todo[:5]) or '<li><div class="none">Nothing to do.</div></li>'
+        f'<li data-finding="{esc(f["rule"] + " " + f["arn"])}"><div><a href="#{esc(link)}">{esc(what)}</a>'
+        f'<div class="small">{esc(why)}</div></div></li>'
+        for what, link, why, f in first_steps(open_, report["collected_at"][:10])) or '<li><div class="none">Nothing to do.</div></li>'
+    beyond = len(unalerted(open_)) - FIRST_STEPS
+    more = (f'<p class="small"><button type="button" class="as-link" data-tier="1">{plural(beyond, "more resource")} failing with '
+            'nobody alerted</button></p>'
+            if beyond > 0 else "")
     counts = report["resources"]
     by_rule = {rule: len(items) for rule, items in todo}
-    owners = report["owners"]
-    owner_total = sum(owners.values()) or 1
-    owner_colours = {"tag": "#2f6b4f", "stack": "#4f8a6c", "CloudTrail": "#93b59f", "AWS-created": "#c6d3cb", "unknown": "var(--t2)"}
-    owner_bar = "".join(f'<i style="width:{100 * n / owner_total:.2f}%;background:{owner_colours.get(k, "#999")}" title="{esc(k)}: {n}"></i>'
-                        for k, n in owners.items())
-    owner_keys = "".join(f'<span><span class="sw" style="background:{owner_colours.get(k, "#999")}"></span> {esc(k)} {n}</span>'
-                         for k, n in owners.items())
     live = report.get("monitoring", [])
     rated = ('<p class="small">Live resources by rating (<a href="#monitoring">what each one is missing</a>):</p>'
              + grade_bar(live)) if live else ""
@@ -1576,17 +1623,14 @@ def overview(open_, report, todo, workloads):
     # One priority list: the agent's conclusions when it wrote any, else the report's own, never both
     priorities = (brief_panel(report, report["rules"], open_) if brief and brief["decisions"] else
                   f'<section class="first-actions"><h2>Do these first</h2><p class="lead">Ordered by harm: failures nobody '
-                  f'hears about come before tidying.</p><ol class="first">{first}</ol>{owner_question(brief)}</section>')
+                  f'hears about come before tidying.</p><ol class="first">{first}</ol>{more}{owner_question(brief)}</section>')
     return f"""<section class="panel" id="start" role="tabpanel" aria-labelledby="tab-start">
 {partial_view(report)}{priorities}{lower_priority(open_)}{changes_panel(report)}<div class="cols"><div><h2>Workloads at risk</h2><p class="lead">Resources that call each other, share a dead-letter queue or a stack, worst
 first. <a href="#workloads">All workloads</a>.</p>{ranked(workloads, 5)}</div>
 <div><h2>What this review read</h2><p class="lead">What it did not read is not a pass.</p>{not_read_html(report)}
 <h2>Account hygiene</h2><p class="lead">How much of the account follows the basics.</p>
 {rated}
-<div class="hyg" style="margin-top:14px">{meters}</div>
-<h3 style="margin-top:22px">Who owns what</h3><p class="small">Where each resource's owner came from. Unknown means
-nobody tagged it, it is in no stack, and CloudTrail's 90 days do not show who made it.</p>
-<div class="meter" style="height:14px">{owner_bar}</div><div class="keys">{owner_keys}</div></div></div>
+<div class="hyg" style="margin-top:14px">{meters}</div></div></div>
 </section>"""
 
 
@@ -1784,15 +1828,23 @@ reaches anyone. The rating is computed from these columns and the findings, not 
 {body}</section>"""
 
 
-def workload_section(group, rules, open_=False):
+def workload_section(group, rules, open_=False, unread=frozenset()):
+    """unread: ARNs with a monitoring check this caller could not read: not a pass, whatever else was found."""
     def pills(r):
         return "".join(f'<a class="pill {tier_class(r["tiers"].get(rule, r["tier"]))}" href="#f-{esc(anchor(rule + r["arn"]))}">'
                        f'{esc(rules[rule]["title"])}</a>'
-                       for rule in r["rules"]) or '<span class="small">fine</span>'
+                       for rule in r["rules"]) + (f'<a class="pill t0" href="#m-{esc(r["type"])}">can&#x27;t tell</a>'
+                                                  if r["arn"] in unread else "")
 
+    shown = [r for r in group["resources"] if r["rules"] or r["arn"] in unread]
+    rest = [r["name"] for r in group["resources"] if not r["rules"] and r["arn"] not in unread]
     rows = "".join(
         f'<tr><td class="name">{esc(r["name"])}</td><td>{esc(TYPE_NAMES.get(r["type"], r["type"]))}</td><td>{esc(r["owner"])}</td>'
-        f'<td>{pills(r)}</td></tr>' for r in group["resources"])
+        f'<td>{pills(r)}</td></tr>' for r in shown)
+    table = (f'<table><thead><tr><th>Resource</th><th>Type</th><th>Likely owner</th><th>To fix</th></tr></thead>'
+             f'<tbody{paged(PAGE["table"], len(shown))}>{rows}</tbody></table>' if shown else "")
+    others = (f'<details><summary>{len(rest)}{" more" if shown else ""} with no open finding</summary>'
+              f'<p class="small">{esc(", ".join(rest))}</p></details>' if rest else "")
     owners = ", ".join(group["owners"]) or "unknown"
     drawing = flow(group)
     lines = connections(group)
@@ -1810,26 +1862,27 @@ def workload_section(group, rules, open_=False):
                        if n["evidence"] else "") + '.</span></div>' for n in group["notes"])
     first = group["first"]
     aside = (f'<span class="aside"><span>{esc(lead(first))}</span><span class="small">on {esc(first["name"])}; likely owner {esc(owners)}</span>'
-             f'{tally(group["by_tier"])}</span>' if first else f'<span class="aside small">Nothing to fix; likely owner {esc(owners)}</span>')
-    return f"""<details class="wl fold" id="w-{esc(anchor(group['name']))}"{' open' if open_ else ''}><summary>{dot(group['worst'])}
+             f'{tally(group["by_tier"])}</span>' if first else f'<span class="aside small">{"Some checks could not be read" if shown else "No open finding"}; '
+                                                  f'likely owner {esc(owners)}</span>')
+    worst = 0 if shown and not first else group["worst"]
+    return f"""<details class="wl fold" id="w-{esc(anchor(group['name']))}"{' open' if open_ else ''}><summary>{dot(worst)}
 <div><h3>{esc(group['name'])}</h3><div class="reason">{plural(len(group['resources']), 'resource')}; {esc(reason(group))}</div></div>
 {aside}</summary><div class="body">
 {analysis(group, rules)}{first_step(group)}{notes}{drawing}{links}
-<table><thead><tr><th>Resource</th><th>Type</th><th>Likely owner</th><th>To fix</th></tr></thead>
-<tbody{paged(PAGE['table'], len(group['resources']))}>{rows}</tbody></table></div></details>"""
+{table}{others}</div></details>"""
 
 
-def workloads_panel(workloads, rules):
+def workloads_panel(workloads, rules, unread):
     grouped = [g for g in workloads if g["name"] != ALONE]
     alone = next((g for g in workloads if g["name"] == ALONE), None)
     alone_html = ""
     if alone:
-        flagged = {**alone, "resources": [r for r in alone["resources"] if r["rules"]]}
-        fine = [r for r in alone["resources"] if not r["rules"]]
+        flagged = {**alone, "resources": [r for r in alone["resources"] if r["rules"] or r["arn"] in unread]}
+        quiet = len(alone["resources"]) - len(flagged["resources"])
         alone_html = (f'<h2>Not connected to anything</h2><p class="lead">No trigger, dead-letter link or stack ties these to other '
-                      f'resources. {len(fine)} more have nothing to fix and are not listed.</p>'
-                      + (workload_section({**flagged, "name": "Standalone resources with something to fix"}, rules) if flagged["resources"] else ""))
-    body = "".join(workload_section(g, rules, open_=i == 0 and bool(g["first"])) for i, g in enumerate(grouped))
+                      f'resources. {quiet} more have no open finding and are not listed.</p>'
+                      + (workload_section({**flagged, "name": "Standalone resources with something to fix or check"}, rules, unread=unread) if flagged["resources"] else ""))
+    body = "".join(workload_section(g, rules, i == 0 and bool(g["first"]), unread) for i, g in enumerate(grouped))
     open_count = sum(1 for g in grouped if g["first"])
     return f"""<section class="panel" id="workloads" role="tabpanel" aria-labelledby="tab-workloads">
 <h2>Workloads</h2><p class="lead">Resources grouped by what connects them: triggers, queues and their dead-letter queues,
@@ -1858,6 +1911,9 @@ UNUSED = {("IDLE", "volume"): "Unattached EBS volumes", ("IDLE", "address"): "Un
           ("APIGW_CACHE_UNUSED", "api"): "API caches nothing hits",
           ("DDB_CAPACITY_UNUSED", "table"): "Table capacity mostly unused",
           ("KINESIS_SHARDS_UNUSED", "stream"): "Stream shards mostly unused"}
+
+
+ASK = {"EC2_LOW_USE": ": does anyone still need them?"}  # low CPU and traffic are a question for the owner, not proof
 
 
 def unused_by_kind(priced):
@@ -1896,7 +1952,7 @@ def unused_groups(priced, today, accepted=()):
         kept = json.dumps([f["arn"] for f in accepted if (f["rule"], f["type"]) == (rule, kind)])
         out.append(f'<details class="task fold" id="u-{esc(anchor(rule + kind))}" data-rule="{esc(rule)}" data-kept="{esc(kept)}">'
                    f'<summary>{dot(items[0]["tier"])}'
-                   f'<div><h3>{esc(label)}</h3><span class="small">{plural(len(items), "resource")}; likely owners {esc(top)}'
+                   f'<div><h3>{esc(label)}{ASK.get(rule, "")}</h3><span class="small">{plural(len(items), "resource")}; likely owners {esc(top)}'
                    f'{" and others" if len(owners) > 3 else ""}</span><div class="small progress"></div></div>'
                    f'<span class="aside"><b>{money(total)}</b><span class="small">a month</span></span>'
                    f'</summary><div class="body"><div class="bulk"><b>Decide for the group</b>{decide_together(label, today)}'
@@ -1911,39 +1967,34 @@ def unused_groups(priced, today, accepted=()):
     return "".join(out)
 
 
+EC2_ROW = "EC2 instances running"  # review.estimate's label
 NOT_ESTIMATED = ("Not in it: data transfer, requests, Aurora storage, DynamoDB, Lambda, containers, backups and other services; "
                  "tax; and what lowers a bill: Reserved Instances, Savings Plans, credits.")
 
 
-def estimate_html(estimate):
+def use_unread(estimate):
+    return (f"Use of {plural(estimate['use_unread'], 'running EC2 instance')}: no CPU or network data in the snapshot, so whether "
+            "anyone uses them is unknown.")
+
+
+def estimate_html(estimate, low_use):
+    """low_use: open findings on barely used instances, the part of the EC2 total worth asking about."""
     if not estimate["rows"]:
         return '<p class="none">Nothing this review can price was read.</p>'
-    rows = "".join(f'<tr><td>{esc(r["label"])}</td><td class="num">{r["count"]:,}</td><td>{esc(r["note"])}</td>'
-                   f'<td class="num">{money(r["usd"])}</td></tr>' for r in estimate["rows"])
-    out = (f'<p class="lead">About {money(estimate["total"])} a month: an estimate from list prices ({esc(estimate["region"])}, instance '
-           f'prices read {esc(estimate["read"])}), not a bill. It includes what looks unused below. '
+    waste, priced = sum(f["monthly"] for f in low_use), sum(1 for f in low_use if f["monthly"])
+    price = f", {money(waste)}" + (f" for the {priced} with a price" if priced < len(low_use) else "") if priced else ""
+    quiet = (f'; <a href="#a-{anchor("EC2_LOW_USE")}">{len(low_use)} barely used{price}</a>'
+             if low_use else "")
+    rows = "".join(f'<tr><td>{esc(r["label"])}</td><td class="num">{r["count"]:,}</td><td>{esc(r["note"])}'
+                   f'{quiet if r["label"] == EC2_ROW else ""}</td><td class="num">{money(r["usd"])}</td></tr>' for r in estimate["rows"])
+    return (f'<p class="lead">About {money(estimate["total"])} a month: an estimate from list prices ({esc(estimate["region"])}, instance '
+           f'prices read {esc(estimate["read"])}), not a bill. It includes what looks unused above. '
            + (f'<b>Missing, because this review could not read them: {esc(", ".join(estimate["unread"]))}.</b> ' if estimate["unread"] else "")
            + f'{NOT_ESTIMATED}</p>'
            f'<table><thead><tr><th>What</th><th class="num">How many</th><th>Counted as</th><th class="num">A month</th></tr></thead>'
-           f'<tbody>{rows}</tbody></table>')
-    if estimate["instances"]:
-        def known(value, shown):
-            return "unknown" if value is None else esc(shown(value))
-
-        def percent(value):
-            return f"{value} %"
-        rows = "".join(
-            f'<tr><td class="name">{esc(i["name"])}<div class="why">{esc(i["id"])}</div></td><td>{esc(i["type"])}</td>'
-            f'<td class="num">{known(i["usd"], money)}</td>'
-            f'<td class="num">{known(i["cpu"], percent)}</td><td class="num">{known(i["peak"], percent)}</td>'
-            f'<td>{known(i["alarm"], lambda reaches: "yes" if reaches else "none")}</td>'
-            f'<td>{known(i["snapshot"], lambda day: day or "none")}</td></tr>' for i in estimate["instances"])
-        out += (f'<h2>Running instances</h2><p class="lead">Low CPU is a question for the owner, not proof an instance is unused: '
-                'memory, GPU and standby use do not show here. An alarm counts when it names the instance and reaches someone; '
-                'backups made without EBS snapshots do not show.</p><table><thead><tr><th>Instance</th><th>Type</th>'
-                '<th class="num">A month</th><th class="num">Average CPU</th><th class="num">Peak CPU</th><th>Alarm</th>'
-                f'<th>Last EBS snapshot</th></tr></thead><tbody{paged(PAGE["table"], len(estimate["instances"]))}>{rows}</tbody></table>')
-    return out
+           f'<tbody>{rows}</tbody></table>'
+           + ('<p class="small">Alarms and backups of EC2 instances are not reviewed.</p>'
+              if any(r["label"] == EC2_ROW for r in estimate["rows"]) else ""))
 
 
 def cost_panel(cost, report):
@@ -1963,14 +2014,14 @@ def cost_panel(cost, report):
     else:
         spend_html = {
             "ok": '<p class="none">Cost Explorer shows no spend in this region for the last three months.</p>',
-            "not collected": '<p class="none">Not read. Collect with <code>--cost</code> to see spend by service; AWS bills '
+            "not collected": '<p class="none">Spend by service: collect with <code>--cost</code> to see it; AWS bills '
                              'Cost Explorer at $0.01 a request, one per region.</p>',
         }.get(spend["status"], f'<p class="none">Cost Explorer {esc(spend["status"])}: spend unknown. See Can\'t see.</p>')
-        spend_html += ('<p class="small">Without Cost Explorer, CloudWatch can show the account\'s charges by service, free, once '
-                       'billing alerts are on. That is a setting in Billing preferences (of the payer account, in an organization) '
-                       'and the owner\'s decision. Until then, use the estimate below.</p>')
+        spend_html += ('<p class="small">CloudWatch can show the account\'s charges by service, free, once the owner turns on '
+                       'billing alerts in Billing preferences (of the payer account, in an organization).</p>')
+    silent = ""
     if cost["silent_billing_alarms"]:
-        spend_html += (f'<p><b>{esc(", ".join(cost["silent_billing_alarms"]))}</b> cannot warn anyone: the account publishes no '
+        silent = (f'<p><b>{esc(", ".join(cost["silent_billing_alarms"]))}</b> cannot warn anyone: the account publishes no '
                        'billing metric for it to watch.</p>')
     if hub["status"] == "ok" and hub["recommendations"]:
         rows = "".join(f'<tr><td class="name">{esc(r["resource"])}<div class="why">{esc(r["type"])}</div></td>'
@@ -1994,29 +2045,38 @@ def cost_panel(cost, report):
     top = "".join(f'<tr><td class="name">{esc(g["name"])}</td><td class="num">{g["gb"]:,.3f} GB</td><td class="num">{money(g["usd"])}</td>'
                   f'<td>{"expires" if g["expires"] else "<b>never expires</b>"}</td></tr>' for g in logs["top"])
     logs_html = (f'<p class="lead">{logs["total_gb"]:,.3f} GB stored, {logs["never_gb"]:,.3f} GB of it in groups that never expire: '
-                 f'about {money(logs["never_usd"])} a month and growing, at ${logs["price"]} per GB-month (the us-east-1 price; '
+                 f'about {money(logs["never_usd"])} a month, at ${logs["price"]} per GB-month (the us-east-1 price; '
                  f'other regions differ by cents). Ingestion is billed separately and is often the larger part.</p>'
                  + (f'<table><thead><tr><th>Log group</th><th class="num">Stored</th><th class="num">A month</th><th>Retention</th></tr>'
                     f'</thead><tbody>{top}</tbody></table>' if top else ""))
     open_ = [f for f in report["findings"] if not f.get("baselined")]
     idle, by_rule = idle_counts(open_)
-    priced = sorted((f for f in open_ if f.get("monthly")), key=lambda f: (-f["monthly"], f["name"]))
+    priced = sorted(wasted(open_), key=lambda f: (-f["monthly"], f["name"]))
     unused_html = (f'<p class="lead">About {money(sum(f["monthly"] for f in priced))} a month, estimated at us-east-1 prices, '
                    'grouped by kind, costliest first.</p>' + unused_groups(
                        priced, report["collected_at"][:10], [f for f in report["findings"] if f.get("baselined") and f.get("monthly")])
                    if priced else "")
+    if maybe_owned(open_):
+        unused_html += (f'<p>Not counted: {maybe_owned(open_)}: <a href="#a-{anchor("IDLE_UNVERIFIED")}">'
+                        'check before deleting</a>.</p>')
     split = "; ".join(f'{plural(n, WASTE[rule])} in <a href="#a-{esc(anchor(rule))}">{esc(ACTIONS[rule])}</a>'
                       for rule, n in by_rule.items() if n)
-    return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">
-<h2>{"Spend in this account" if spend["source"] == "cloudwatch" else "Spend in this region"}</h2>{spend_html}
-<h2>What is here, at list price</h2>{estimate_html(cost["estimate"])}
-<h2>Savings AWS recommends</h2>{hub_html}
-<h2>Log storage</h2>{logs_html}
+    spend_read, hub_read = spend["status"] == "ok", hub["status"] == "ok"
+    spend_title = "Spend in this account" if spend["source"] == "cloudwatch" else "Spend in this region"
+    unread = ("" if spend_read else spend_html) + ("" if hub_read else hub_html) + (
+        f'<p class="none">{use_unread(cost["estimate"])}</p>' if cost["estimate"]["use_unread"] else "")
+    low_use = [f for f in open_ if f["rule"] == "EC2_LOW_USE"]
+    return f"""<section class="panel" id="cost" role="tabpanel" aria-labelledby="tab-cost">{silent}
 <h2>Paid for, maybe unused</h2>{unused_html}<p class="lead">{f'{idle} idle or empty: {split}.' if idle else "No idle resource found."}
 Reviewed here: idle functions, queues, services, load balancers, NAT gateways and interface endpoints; unused provisioned
 concurrency, table capacity and stream shards; API caches nothing hits; alarms on deleted resources; instances stopped for
 30 days or more or barely used, databases nobody connects to, unattached EBS volumes and Elastic IPs not in use. Instance and database rightsizing: Cost Optimization
-Hub.</p></section>"""
+Hub.</p>
+{f"<h2>{spend_title}</h2>{spend_html}" if spend_read else ""}
+<h2>What is here, at list price</h2>{estimate_html(cost["estimate"], low_use)}
+{f"<h2>Savings AWS recommends</h2>{hub_html}" if hub_read else ""}
+{f"<h2>Log storage</h2>{logs_html}" if logs["top"] else ""}
+{f"<h2>Not read</h2>{unread}" if unread else ""}</section>"""
 
 
 def security_panel(security):
@@ -2316,7 +2376,8 @@ def page(report):
     security = report["security"]
     live = report.get("monitoring", [])
     gaps = sum(1 for r in live if any(c[1] == "gap" for c in r["cells"]))
-    idle = sum(f.get("monthly") or 0 for f in open_)
+    unread = {r["arn"] for r in live if any(c[1] == "unknown" for c in r["cells"])}
+    idle = sum(f["monthly"] for f in wasted(open_))
     tabs = [("start", "Start here", ""),
             ("monitoring", "Monitoring", f"{gaps} / {len(live)}" if live else 0), ("workloads", "Workloads",
              sum(1 for g in report["workloads"] if g["name"] != ALONE)), ("cost", "Cost", f"~${idle:,.0f}/mo" if idle else ""),
@@ -2340,7 +2401,7 @@ Contains account details: keep this file private.</p>{scope_line(report)}
 <main class="wrap"><textarea id="out" aria-label="Copied text"></textarea>
 {overview(open_, report, todo, report['workloads'])}
 {monitoring_panel(report.get("monitoring", []))}
-{workloads_panel(report['workloads'], report['rules'])}
+{workloads_panel(report['workloads'], report['rules'], unread)}
 {cost_panel(report['cost'], report)}
 {security_panel(security)}
 {findings_panel(open_, today, report, summary_table(open_, report, counts) + triage_bar(counts), len(todo))}
@@ -2357,6 +2418,7 @@ def text(fragment):
 
 
 SUMMARY_TIER1 = 10  # resources listed: the summary must stay a few KB on a large account
+SUMMARY_CHECKS = 4  # with a read-only check, latest failures first; the report has the others
 SUMMARY_REQUESTS = 3  # with an investigation request: the reply gives the owner at most three decisions
 
 
@@ -2367,7 +2429,6 @@ def summary(report, html_path=""):
     open_ = [f for f in findings if not f.get("baselined")]
     head, last, earlier = verdict(open_, report)
     counts = {t: sum(1 for f in open_ if f["tier"] == t) for t in ORDER}
-    todo = actions(open_)
     out = [f"# Account review {report['account']} {report['region']}, read {report['collected_at'][:10]}", ""]
     if report.get("scope"):
         out += [scope_text(report), ""]
@@ -2379,32 +2440,26 @@ def summary(report, html_path=""):
            "Open findings by harm: " + (", ".join(f"{TIERS[t][0].lower()} {counts[t]}" for t in ORDER if counts[t]) or "none")
            + f"; {sum(map(planned, findings))} of these planned, {len(findings) - len(open_)} more with the risk accepted.", *changes_summary(report), "", "## Not read", ""]
     out += [f"- {label}: {line}" for label, line, _, _ in not_read(report)]
-    tier1 = {}
-    for f in sorted((f for f in open_ if f["tier"] == 1), key=lambda f: (f["name"], not f["last_seen"])):
-        tier1.setdefault(f["arn"], f)  # its failure; the missing alarm is what tier 1 means
-    latest = sorted(tier1.values(), key=lambda f: f["last_seen"], reverse=True)  # stable: names stay in order on a tie
+    latest = unalerted(open_)
+    day = report["collected_at"][:10]
     out += ["", "## Failing, nobody alerted", ""] + ([
         f"- {f['name']}: {lead(f)}. "
-        + (f"Planned: {decision_text(f, report['collected_at'][:10])}. " if planned(f) else f"Likely owner {f['owner']}. ")
-        + f"Check: `{f['repro']}`"
-        + (f"\n  Investigation request: {investigation(f, report['account'], report['region'], report['collected_at'][:10])}"
-           if f["rule"] in QUESTIONS and i < SUMMARY_REQUESTS else "")
+        + (f"Planned: {decision_text(f, day)}." if planned(f) else f"Likely owner {f['owner']}.")
+        + (f"\n  Investigation request: {investigation(f, report['account'], report['region'], day)}"  # ends with the check
+           if f["rule"] in QUESTIONS and i < SUMMARY_REQUESTS else f" Check: `{f['repro']}`" if i < SUMMARY_CHECKS else "")
         for i, f in enumerate(latest[:SUMMARY_TIER1])] or ["- None."])
-    if len(tier1) > SUMMARY_TIER1:
-        out.append(f"- {len(tier1) - SUMMARY_TIER1} more resources: the report's All findings tab, filtered to tier 1.")
+    if len(latest) > SUMMARY_TIER1:
+        out.append(f"- {len(latest) - SUMMARY_TIER1} more resources: the report's All findings tab, filtered to tier 1.")
     out += ["", "## Do these first", ""] + [
-        f"{i}. {ACTIONS.get(rule, rule)}: {plural(len(items), 'resource')}; owners "
-        + ", ".join(sorted({f['owner'] for f in items})[:3]) + (" and others" if len({f["owner"] for f in items}) > 3 else "")
-        for i, (rule, items) in enumerate(todo[:5], 1)]
+        f"{i}. {what}" + ("" if f["tier"] == 1 else f": {why}") for i, (what, _, why, f) in enumerate(first_steps(open_, report["collected_at"][:10]), 1)]
     at_risk = [g for g in report["workloads"] if g["name"] != ALONE and g["first"]][:5]
     out += ["", "## Workloads at risk", ""] + ([
         f"- {g['name']}: {lead(g['first'])} ({g['first']['name']}); likely owner {', '.join(g['owners']) or 'unknown'}"
         for g in at_risk] or ["- None."])
     rows = report.get("monitoring", [])
     if rows:
-        grades, done, better = grade_text(rows)
-        out += ["", "## Hygiene rating", "", f"- Live resources: {grades}"]
-        out += [f"- Done well: {x}" for x in done] + [f"- Can be better: {x}" for x in better]
+        grades, done, _ = grade_text(rows)  # what can be better is the next section
+        out += ["", "## Hygiene rating", "", f"- Live resources: {grades}"] + [f"- Done well: {x}" for x in done]
     out += ["", "## Monitoring coverage", ""]
     for kind, title in TYPE_PLURALS.items():
         mine = [r for r in rows if r["type"] == kind]
@@ -2418,7 +2473,7 @@ def summary(report, html_path=""):
                        + "; alert reaches someone: " + ", ".join(f"{k} {n}" for k, n in sorted(routes.items())))
     if not rows:
         out.append("- No live function, queue, service, load balancer, rule or contact center.")
-    cost, priced = report["cost"], [f for f in open_ if f.get("monthly")]
+    cost, priced = report["cost"], wasted(open_)
     out += ["", "## Cost", ""]
     if cost["spend"]["status"] == "ok" and cost["spend"]["rows"]:
         last = cost["spend"]["months"][-1]
@@ -2440,7 +2495,11 @@ def summary(report, html_path=""):
     out += [f"- {label}: {plural(len(items), 'resource')}, {money(total)} a month" for label, items, total in unused_by_kind(priced)]
     if priced:
         out.append(f"- Paid for, maybe unused, in all: {money(sum(f['monthly'] for f in priced))} a month")
-    out += ["", "## Can't see", ""] + ([f"- {r['api']} ({r['status']} {r['code']}): {r['consequence']}" for r in report["coverage"]]
+    if maybe_owned(open_):
+        out.append(f"- Not counted: {maybe_owned(open_)}")
+    if cost["estimate"]["use_unread"]:
+        out.append(f"- {use_unread(cost['estimate'])}")
+    out += ["", "## Can't see", ""] + ([f"- {r['api']} ({r['status']}{'' if r['status'] == 'denied' else ' ' + r['code']}): {r['consequence']}" for r in report["coverage"]]
                                        or ["- Every call was allowed."])
     if access_policy(report):
         out += ["", "Read-only access that would close these gaps (the owner's decision): "

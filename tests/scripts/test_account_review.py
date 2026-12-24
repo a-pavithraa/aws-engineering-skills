@@ -441,10 +441,9 @@ class EstimateTest(unittest.TestCase):
         self.assertIn("1 are over a year old", rows["EBS snapshots"]["note"])
         self.assertIn("at most $2.00 of it", rows["EBS snapshots"]["note"])
         self.assertAlmostEqual(found["total"], sum(r["usd"] for r in found["rows"]), places=2)
-        self.assertEqual(["2026-11-30", ""], [i["snapshot"] for i in found["instances"]])
         page = render.page(report)
         self.assertIn("not a bill", page)
-        self.assertIn("Running instances", page)
+        self.assertIn("Alarms and backups of EC2 instances are not reviewed.", page)
 
     def test_the_estimate_names_what_it_could_not_read(self):
         data = inject(snapshot("admin"), "rds", "describe_db_instances", [], status="denied")
@@ -452,12 +451,6 @@ class EstimateTest(unittest.TestCase):
         self.assertEqual(["RDS databases"], report["cost"]["estimate"]["unread"])
         self.assertIn("could not read them: RDS databases.", render.page(report))
         self.assertIn("Missing, not readable: RDS databases", render.summary(report))
-
-    def test_a_snapshot_from_an_older_collector_claims_no_missing_backup(self):
-        data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [
-            {k: v for k, v in Ec2Test.INSTANCE.items() if k != "UsageOperation"}]}]}])
-        [instance] = review.build(data)["cost"]["estimate"]["instances"]
-        self.assertEqual((None, None, None), (instance["snapshot"], instance["cpu"], instance["usd"]))
 
     def billing(self, series):
         data = snapshot("client_shaped")
@@ -1922,7 +1915,7 @@ class BriefTest(unittest.TestCase):
         line = html.unescape(re.sub(r"<[^>]+>", "", start.split('<p class="lower">', 1)[1].split("</p>", 1)[0]))
         for tier in (4, 5, 0):
             self.assertIn(f'{sum(1 for f in open_ if f["tier"] == tier)} {render.TIERS[tier][0].lower()}', line)
-        self.assertIn(render.money(sum(f.get("monthly") or 0 for f in open_)), line)
+        self.assertIn(render.money(sum(f["monthly"] for f in open_ if f["status"] == "FAIL")), line)
         self.assertLess(start.index("Do these first"), start.index('<p class="lower">'))
 
     def test_start_here_says_what_was_not_read_before_any_conclusion(self):
@@ -2080,7 +2073,7 @@ class CostTest(unittest.TestCase):
         data["calls"] = [c for c in data["calls"] if c["service"] != "ce"]
         report = review.build(data)
         self.assertEqual("not collected", report["cost"]["spend"]["status"])
-        self.assertIn("Collect with <code>--cost</code>", render.page(report))
+        self.assertIn("collect with <code>--cost</code>", render.page(report))
 
 
 class SecurityTest(unittest.TestCase):
@@ -2114,6 +2107,236 @@ class SecurityTest(unittest.TestCase):
     def test_output_from_another_account_is_refused(self):
         with self.assertRaises(ValueError):
             review.build(snapshot("admin"), prowler=[self.prowler("x", account="999999999999")])
+
+
+class ConclusionsNotInventoryTest(unittest.TestCase):
+    """The report says what to act on; what is merely there, or was not read, never reads as advice or as a pass."""
+
+    def panel(self, report, key):
+        return render.page(report).split(f'<section class="panel" id="{key}"', 1)[1].split('<section class="panel"', 1)[0]
+
+    def test_an_idle_resource_a_stack_may_own_is_never_a_deletion_task(self):
+        report = review.build(snapshot("client_shaped"))
+        idle = {f["name"]: f for f in report["findings"] if f["rule"] == "IDLE"}
+        self.assertNotIn("then delete", idle["arv-orphan"]["fix"])
+        self.assertNotIn("then delete", idle["arv-lb-idle"]["fix"])
+        self.assertNotIn("no stack", idle["arv-lb-idle"]["why"])
+        tasks = dict(render.actions(report["findings"]))
+        self.assertEqual({"UNVERIFIED"}, {f["status"] for f in tasks["IDLE_UNVERIFIED"]})
+        self.assertNotIn("IDLE", tasks)  # nothing here is known to be outside a stack
+        orphan = next(f for f in report["findings"] if f["name"] == "arv-orphan")
+        step = render.first_step({"first": orphan})
+        self.assertIn("not a deletion candidate", step)
+        self.assertNotIn("Confirm and delete", step)
+        self.assertIn("before deleting anything on <a", step)
+
+    def test_network_resources_need_a_readable_stack_list_before_deletion_advice(self):
+        data = inject(snapshot("admin"), "ec2", "describe_nat_gateways", [{"NatGateways": [
+            {"NatGatewayId": "nat-1", "State": "available"}]}])
+        inject(data, "ec2", "describe_vpc_endpoints", [{"VpcEndpoints": [
+            {"VpcEndpointId": "vpce-1", "VpcEndpointType": "Interface", "State": "available", "ServiceName": "s", "SubnetIds": ["a"]}]}])
+        inject(data, "elb", "describe_load_balancers", [{"LoadBalancerDescriptions": [{"LoadBalancerName": "arv-classic", "Instances": []}]}])
+        metrics(data, [{"Label": label, "Timestamps": ["2026-12-01T00:00:00Z"], "Values": [0.0]} for label in (
+            "AWS/NATGateway|BytesOutToDestination|Sum|nat-1", "AWS/PrivateLinkEndpoints|BytesProcessed|Sum|vpce-1",
+            "AWS/ELB|RequestCount|Sum|arv-classic", "AWS/ELB|HTTPCode_ELB_5XX|Sum|arv-classic")])
+        kinds = {"nat_gateway", "vpc_endpoint", "classic_lb", "load_balancer"}
+        for status, blocked in (("FAIL", False), ("UNVERIFIED", True)):
+            with self.subTest(status):
+                found = review.build(deny(data, "cloudformation", "describe_stacks") if blocked else data)["findings"]
+                self.assertEqual({(kind, status) for kind in kinds}, {(f["type"], f["status"]) for f in found
+                                                                     if f["rule"] == "IDLE" and f["type"] in kinds})
+
+    LEFTOVERS = {"instance", "volume", "address", "database", "service", "cluster", "log_group"}
+
+    def leftovers(self):
+        """One unused resource of each kind that needs no traffic data, named as owners name them."""
+        name = lambda value: [{"Key": "Name", "Value": value}]
+        data = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {"InstanceId": "i-old", "State": {"Name": "stopped"}, "Tags": name("arv-old-box"),
+             "StateTransitionReason": "User initiated (2026-09-01 10:00:00 GMT)"}]}]}])
+        inject(data, "ec2", "describe_volumes", [{"Volumes": [
+            {"VolumeId": "vol-1", "State": "available", "VolumeType": "gp3", "Size": 100, "Tags": name("arv-data")}]}])
+        inject(data, "ec2", "describe_addresses", [{"Addresses": [
+            {"AllocationId": "eipalloc-1", "PublicIp": "52.14.0.9", "Tags": name("arv-ip")}]}])
+        inject(data, "ec2", "describe_nat_gateways", [{"NatGateways": [
+            {"NatGatewayId": "nat-1", "State": "available", "Tags": name("arv-nat")}]}])
+        metrics(data, [{"Label": "AWS/NATGateway|BytesOutToDestination|Sum|nat-1", "Timestamps": ["2026-12-01T00:00:00Z"], "Values": [0.0]}])
+        inject(data, "rds", "describe_db_instances", [{"DBInstances": [{**DatabaseTest.DB, "DBInstanceStatus": "stopped"}]}])
+        cluster = "arn:aws:ecs:us-west-2:111122223333:cluster/arv-empty"
+        next(c for c in data["calls"] if c["operation"] == "describe_clusters")["pages"][0]["clusters"].append(
+            {"clusterArn": cluster, "clusterName": "arv-empty"})
+        next(c for c in data["calls"] if c["operation"] == "describe_services")["pages"][0]["services"].append(
+            {"serviceArn": cluster.replace(":cluster/", ":service/") + "/arv-zero", "serviceName": "arv-zero", "clusterArn": cluster,
+             "desiredCount": 0, "runningCount": 0})
+        next(c for c in data["calls"] if c["operation"] == "describe_log_groups")["pages"][0]["logGroups"].append(
+            {"logGroupName": "/aws/lambda/arv-gone", "storedBytes": 10,
+             "arn": "arn:aws:logs:us-west-2:111122223333:log-group:/aws/lambda/arv-gone:*"})
+        return data
+
+    def test_no_kind_of_unused_resource_is_a_deletion_candidate_while_stacks_are_unreadable(self):
+        for status, blocked in (("FAIL", None), ("UNVERIFIED", "describe_stacks"), ("UNVERIFIED", "list_stack_resources")):
+            with self.subTest(status=status, blocked=blocked):
+                data = self.leftovers()
+                found = review.build(deny(data, "cloudformation", blocked) if blocked else data)["findings"]
+                self.assertEqual({(kind, status) for kind in self.LEFTOVERS},
+                                 {(f["type"], f["status"]) for f in found if f["rule"] == "IDLE" and f["type"] in self.LEFTOVERS})
+                self.assertTrue(all(("then delete" in f["fix"]) is (status == "FAIL") for f in found
+                                    if f["rule"] == "IDLE" and f["type"] in self.LEFTOVERS))
+
+    def test_a_named_resource_is_matched_to_its_stack_by_id(self):
+        data = self.leftovers()
+        call = next(c for c in data["calls"] if c["operation"] == "list_stack_resources" and c["status"] == "ok")
+        call["pages"][0]["StackResourceSummaries"] += [
+            {"LogicalResourceId": f"R{n}", "PhysicalResourceId": key} for n, key in enumerate(("i-old", "vol-1", "52.14.0.9", "nat-1"))]
+        stack = call["params"]["StackName"]
+        found = {f["name"]: f for f in review.build(data)["findings"] if f["rule"] == "IDLE"}
+        self.assertEqual({"arv-old-box": stack, "arv-data": stack, "arv-ip": stack},
+                         {name: found[name]["stack"] for name in ("arv-old-box", "arv-data", "arv-ip")})
+        self.assertNotIn("arv-nat", found)  # like any quiet resource with a known stack
+        self.assertIn("stack's template", found["arv-data"]["fix"])
+        self.assertNotIn("no stack", found["arv-data"]["why"])
+
+    def test_a_tag_that_names_the_stack_is_enough_without_cloudformation(self):
+        data = deny(self.leftovers(), "cloudformation", "describe_stacks")
+        next(c for c in data["calls"] if c["operation"] == "get_resources")["pages"][0]["ResourceTagMappingList"].append(
+            {"ResourceARN": "arn:aws:ec2:us-west-2:111122223333:volume/vol-1",
+             "Tags": [{"Key": "aws:cloudformation:stack-name", "Value": "arv-tagged"}]})
+        [found] = [f for f in review.build(data)["findings"] if f["name"] == "arv-data"]
+        self.assertEqual(("FAIL", "arv-tagged"), (found["status"], found["stack"]))
+
+    def test_the_summary_stays_small_when_access_is_restricted_and_much_is_failing(self):
+        for caller in ("admin", "client_shaped"):
+            with self.subTest(caller):
+                report = review.build(snapshot(caller))
+                self.assertLess(len(render.summary(report)), 7500)
+                one = next(f for f in report["findings"] if f["rule"] == "LAMBDA_ERRORS" and f["tier"] == 1)
+                report["findings"] += [{**one, "arn": f"{one['arn']}-{i}", "name": f"arv-copy-{i:02}"} for i in range(12)]
+                text = render.summary(report)
+                self.assertLess(len(text), 8000)
+                failing = text.split("## Failing, nobody alerted")[1].split("## Do these first")[0]
+                self.assertEqual(render.SUMMARY_CHECKS, failing.count("aws "))  # one read-only check each, never repeated
+                self.assertEqual(render.SUMMARY_TIER1, failing.count("Likely owner"))
+                for row in report["coverage"]:
+                    self.assertIn(f"- {row['api']}", text)
+
+    def test_what_a_stack_may_own_is_not_counted_or_decided_as_waste(self):
+        report = review.build(snapshot("client_shaped"))
+        self.assertEqual(16.43, next(f["monthly"] for f in report["findings"] if f["name"] == "arv-lb-idle"))
+        cost, summary = self.panel(report, "cost"), render.summary(report)
+        self.assertNotIn(">arv-lb-idle<", cost)
+        link = f'<a href="#a-{render.anchor("IDLE_UNVERIFIED")}">'
+        self.assertIn(f"3 unused resources, $20.11 a month, may belong to a CloudFormation stack: {link}", cost)
+        total = sum(f["monthly"] for f in report["findings"] if f["status"] == "FAIL")
+        self.assertIn(f"Paid for, maybe unused, in all: {render.money(total)} a month", summary)
+        self.assertIn("Not counted: 3 unused resources, $20.11 a month, may belong to a CloudFormation stack", summary)
+        self.assertIn(f"about {render.money(total)} a month paid for", self.panel(report, "start"))
+        self.assertIn(f"~${total:,.0f}/mo", render.page(report))
+
+    def test_a_workload_never_calls_fine_what_monitoring_cannot_tell(self):
+        report = review.build(snapshot("client_shaped"))
+        unread = [r for r in report["monitoring"] if r["grade"] == "can't tell"]
+        self.assertEqual(["arv-dead-topic"], [r["name"] for r in unread])
+        workloads = self.panel(report, "workloads")
+        self.assertRegex(workloads, r'arv-dead-topic</td>.*?<a class="pill t0" href="#m-function">can&#x27;t tell</a>')
+        section = workloads.split('id="w-' + render.anchor("arv-dead-topic"), 1)[1].split("</details>", 1)[0]
+        self.assertNotIn("Nothing to fix", section)
+        self.assertNotIn(">fine<", workloads)
+
+    def test_another_finding_does_not_hide_what_monitoring_cannot_tell(self):
+        report = review.build(deny(snapshot("admin"), "cloudwatch", "describe_alarms"))
+        row = self.panel(report, "workloads").split('<td class="name">arv-no-alarm</td>', 1)[1].split("</tr>", 1)[0]
+        self.assertIn("racing", row)
+        self.assertIn("can&#x27;t tell", row)
+
+    def test_a_workload_lists_what_is_open_and_names_the_rest_in_one_line(self):
+        report = review.build(snapshot("client_shaped"))
+        group = next(g for g in report["workloads"] if g["name"] == "arv-good")
+        section = render.workload_section(group, report["rules"])
+        self.assertEqual(2, section.count('<tr><td class="name">'))
+        self.assertIn("7 more with no open finding", section)
+        for resource in group["resources"]:
+            self.assertIn(resource["name"], section)  # the workload search reads the page's text
+
+    def test_start_here_names_each_unalerted_failure_once_then_tasks(self):
+        report = review.build(snapshot("client_shaped"))
+        steps = render.first_steps(report["findings"], "2026-12-05")
+        self.assertEqual(["arv-events-refused", "arv-failing", "arv-flow-failing", "arv-orders-dlq"],
+                         sorted(finding["name"] for _, _, _, finding in steps[:4]))
+        self.assertEqual(5, len(steps))
+        start = render.text(self.panel(report, "start"))
+        self.assertIn("44 errors in 44 invocations; nobody is alerted", start)
+        self.assertNotIn("Who owns what", start)
+        listed = render.summary(report).split("## Do these first")[1].split("##")[0]
+        for title, *_ in steps:
+            self.assertIn(title, listed)
+
+    def test_a_resource_failing_twice_is_placed_by_its_latest_failure(self):
+        one = next(f for f in review.build(snapshot("admin"))["findings"] if f["rule"] == "LAMBDA_ERRORS" and f["tier"] == 1)
+        old, recent = {**one, "last_seen": "2026-10-05"}, {**one, "rule": "LAMBDA_THROTTLES", "last_seen": "2026-12-04"}
+        other = {**one, "arn": "other", "name": "other", "last_seen": "2026-12-02"}
+        titles = [what for what, *_ in render.first_steps([old, recent, other], "2026-12-05")]
+        self.assertEqual(["arv-failing was throttled on 4 Dec", "other failed on 2 Dec"], titles)
+
+    def test_a_missing_alarm_is_not_called_a_failure_when_the_failure_was_accepted(self):
+        open_ = [f for f in review.build(snapshot("admin"))["findings"] if (f["rule"], f["name"]) != ("LAMBDA_ERRORS", "arv-failing")]
+        [step] = [what for what, *_ in render.first_steps(open_, "2026-12-05") if "arv-failing" in what]
+        self.assertEqual("arv-failing has no working alarm", step)
+
+    def test_a_step_counts_what_its_task_lists(self):
+        open_ = review.build(snapshot("client_shaped"))["findings"]
+        tasks = {f"a-{render.anchor(rule)}": items for rule, items in render.actions(open_)}
+        steps = [(link, why) for _, link, why, _ in render.first_steps(open_, "2026-12-05") if link in tasks]
+        self.assertTrue(steps)
+        for link, why in steps:
+            self.assertTrue(why.startswith(render.plural(len(tasks[link]), "resource") + ";"), (why, len(tasks[link])))
+
+    def test_more_failures_than_steps_are_counted(self):
+        report = review.build(snapshot("client_shaped"))
+        one = next(f for f in report["findings"] if f["tier"] == 1 and f["last_seen"])
+        report["findings"] += [{**one, "arn": f"{one['arn']}-{i}", "name": f"arv-copy-{i}"} for i in range(3)]
+        self.assertIn("2 more resources failing with nobody alerted", render.text(self.panel(report, "start")))
+        self.assertRegex(self.panel(report, "start"), r'<button [^>]*data-tier="1"[^>]*>2 more resources')  # drops an earlier filter
+
+    def test_cost_leads_with_what_to_act_on_and_ends_with_what_was_not_read(self):
+        cost = self.panel(review.build(snapshot("client_shaped")), "cost")
+        order = [cost.index(f"<h2>{title}</h2>") for title in ("Paid for, maybe unused", "What is here, at list price", "Not read")]
+        self.assertEqual(sorted(order), order)
+        self.assertNotIn("and growing", cost)
+        self.assertNotIn("<h2>Log storage</h2>", cost)  # next to nothing stored: nothing to say
+
+    def test_barely_used_instances_are_a_question_not_an_instance_list(self):
+        quiet, task = Ec2Test().used(9.0, 2e6), f"a-{render.anchor('EC2_LOW_USE')}"
+        report = review.build(quiet)
+        cost = self.panel(report, "cost")
+        self.assertIn("does anyone still need them?", cost)
+        self.assertIn(f'<a href="#{task}">1 barely used, $15.18</a>', cost)
+        quiet["calls"] = [c for c in quiet["calls"] if c["operation"] != "describe_instances"]
+        unpriced = inject(quiet, "ec2", "describe_instances", [{"Reservations": [{"Instances": [
+            {**Ec2Test.INSTANCE, "UsageOperation": "RunInstances:0102"}]}]}])
+        page = render.page(review.build(unpriced))
+        self.assertIn(f'<a href="#{task}">1 barely used</a>', page)  # no price is no reason to leave it out
+        self.assertIn(f'id="{task}"', page)
+        self.assertNotIn("Peak CPU", cost)
+        self.assertNotIn("instances", report["cost"]["estimate"])
+
+    def test_a_barely_used_total_says_how_many_it_prices(self):
+        data = Ec2Test().used(9.0, 2e6)
+        used = data["calls"][-1]["pages"][0]["MetricDataResults"]
+        spot = {**Ec2Test.INSTANCE, "InstanceId": "i-spot", "UsageOperation": "RunInstances:0102"}
+        inject(data, "ec2", "describe_instances", [{"Reservations": [{"Instances": [Ec2Test.INSTANCE, spot]}]}])
+        metrics(data, [{**m, "Label": m["Label"].replace(Ec2Test.INSTANCE["InstanceId"], "i-spot")} for m in used])
+        self.assertIn(">2 barely used, $15.18 for the 1 with a price</a>", self.panel(review.build(data), "cost"))
+
+    def test_an_instance_whose_use_was_not_read_is_not_passed_over(self):
+        never = inject(snapshot("admin"), "ec2", "describe_instances", [{"Reservations": [{"Instances": [Ec2Test.INSTANCE]}]}])
+        for data, said in ((never, True), (Ec2Test().used(9.0, 2e6), False)):
+            report = review.build(data)
+            unread = self.panel(report, "cost").split("<h2>Not read</h2>")[1]
+            self.assertEqual(said, "Use of 1 running EC2 instance" in unread)
+            self.assertEqual(said, "Use of 1 running EC2 instance" in render.summary(report))
+
+    def test_nothing_open_is_not_called_nothing_to_fix(self):
+        self.assertNotIn("othing to fix", self.panel(review.build(snapshot("client_shaped")), "workloads"))
 
 
 class DeterminismTest(unittest.TestCase):

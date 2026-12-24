@@ -52,7 +52,7 @@ SQS_METRICS = (("NumberOfMessagesSent", "Sum"), ("ApproximateAgeOfOldestMessage"
 LB_METRICS = {"application": ("AWS/ApplicationELB", "ProcessedBytes"), "network": ("AWS/NetworkELB", "ProcessedBytes")}
 # a Classic Load Balancer has no ProcessedBytes; its own 5xx are the requests RequestCount skips
 CLASSIC_LB_METRICS = ("RequestCount", "HTTPCode_ELB_5XX")
-INSTANCE_METRICS = (("CPUUtilization", "Average"), ("CPUUtilization", "Maximum"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum"))
+INSTANCE_METRICS = (("CPUUtilization", "Average"), ("NetworkIn", "Sum"), ("NetworkOut", "Sum"))
 EVENTS_METRICS = (("Invocations", "Sum"), ("FailedInvocations", "Sum"))
 STATES_METRICS = (("ExecutionsStarted", "Sum"), ("ExecutionsFailed", "Sum"), ("ExecutionsTimedOut", "Sum"))
 # (label, CloudWatch name): HTTP APIs call it 5xx, REST APIs 5XXError; one label lets one rule read both
